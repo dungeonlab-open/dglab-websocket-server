@@ -1,13 +1,17 @@
 import type { Server, ServerWebSocket } from 'bun';
 
-const PORT = Number(Bun.env.PORT ?? 9998);
-const HEARTBEAT_MS = 30_000;
-const IDLE_TIMEOUT_MS = 5 * 60_000;
-const HTTP_TIMEOUT_MS = 30_000;
-const MESSAGE_PATHS = new Set(['/message', '/v4/message']);
+const PORT = numberFromEnv('PORT', 9998);
+const HEARTBEAT_MS = numberFromEnv('HEARTBEAT_INTERVAL', 30_000);
+const IDLE_TIMEOUT_MS = numberFromEnv('IDLE_TIMEOUT', 5 * 60_000);
+const HTTP_TIMEOUT_MS = numberFromEnv('HTTP_TIMEOUT', 30_000);
+const MESSAGE_PATHS = pathsFromEnv('MESSAGE_PATHS', [
+    '/message',
+    '/v4/message',
+]);
 const CLOSE_CONTROLLER_DISCONNECTED = 4000;
 const CLOSE_CONTROLLER_NOT_FOUND = 4001;
 const CLOSE_IDLE_TIMEOUT = 4002;
+const ACTIVE_LOG_LEVEL = logLevelFromEnv();
 
 interface WSData {
     tid?: string;
@@ -463,7 +467,49 @@ const describeFrameType = (value: unknown): string => {
     return typeof value.type === 'string' ? value.type : '-';
 };
 
+function numberFromEnv(name: string, fallback: number): number {
+    const value = Number(Bun.env[name]);
+    return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function pathsFromEnv(name: string, fallback: string[]): Set<string> {
+    const rawValue = Bun.env[name];
+    if (!rawValue) return new Set(fallback);
+
+    const paths = rawValue
+        .split(',')
+        .map((path) => path.trim())
+        .filter((path) => path.length > 0 && path.startsWith('/'));
+
+    return new Set(paths.length > 0 ? paths : fallback);
+}
+
+function logLevelFromEnv(): LogLevel {
+    if (Bun.env.VERBOSE === 'true') return 'debug';
+
+    const level = Bun.env.LOG_LEVEL?.toLowerCase();
+    if (
+        level === 'debug' ||
+        level === 'info' ||
+        level === 'warn' ||
+        level === 'error'
+    ) {
+        return level;
+    }
+
+    return 'info';
+}
+
+const LOG_WEIGHT: Record<LogLevel, number> = {
+    debug: 10,
+    info: 20,
+    warn: 30,
+    error: 40,
+};
+
 const log = (level: LogLevel, message: string): void => {
+    if (LOG_WEIGHT[level] < LOG_WEIGHT[ACTIVE_LOG_LEVEL]) return;
+
     const line = `[V4] ${message}`;
     if (level === 'debug') {
         console.debug(line);
