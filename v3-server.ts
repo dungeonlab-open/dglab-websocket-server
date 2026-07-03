@@ -8,6 +8,7 @@ const DEFAULT_PUNISHMENT_DURATION = numberFromEnv(
     5,
 );
 const PULSE_REPLACE_DELAY_MS = 150;
+const CLOSE_INVALID_TARGET_ID = 4001;
 
 type ClientId = string;
 type MessageType = string | number;
@@ -19,6 +20,8 @@ const ACTIVE_LOG_LEVEL = logLevelFromEnv();
 
 interface WSData {
     clientId?: ClientId;
+    targetId?: ClientId;
+    hasTargetId?: boolean;
 }
 
 interface ClientEntry {
@@ -70,6 +73,14 @@ class V3SocketServer {
 
     onOpen(ws: ServerWebSocket<WSData>): void {
         const clientId = crypto.randomUUID();
+        const targetId = ws.data.targetId?.trim() ?? '';
+
+        if (ws.data.hasTargetId && !this.isAvailableTarget(targetId)) {
+            log('warn', `拒绝连接：无效 targetId=${targetId}`);
+            ws.close(CLOSE_INVALID_TARGET_ID, 'invalid_target_id');
+            return;
+        }
+
         ws.data.clientId = clientId;
 
         this.connections.set(clientId, {
@@ -85,9 +96,33 @@ class V3SocketServer {
             targetId: '',
             message: 'targetId',
         });
+
+        if (ws.data.hasTargetId) {
+            const result = this.pair(targetId, clientId);
+            if (!result.ok) {
+                log(
+                    'warn',
+                    `拒绝连接：targetId=${targetId} appId=${clientId} code=${result.code}`,
+                );
+                this.connections.delete(clientId);
+                this.wsToClientId.delete(ws);
+                ws.close(CLOSE_INVALID_TARGET_ID, 'invalid_target_id');
+                return;
+            }
+
+            const bindMessage = {
+                type: 'bind',
+                clientId: targetId,
+                targetId: clientId,
+                message: result.code,
+            };
+            this.sendToClient(targetId, bindMessage);
+            this.send(ws, bindMessage);
+        }
+
         log(
             'info',
-            `新 WebSocket 连接：${clientId}，当前连接数：${this.connections.size}`,
+            `新 WebSocket 连接：${clientId}${targetId ? `，目标：${targetId}` : ''}，当前连接数：${this.connections.size}`,
         );
     }
 
@@ -688,6 +723,15 @@ class V3SocketServer {
         return this.webToApp.has(clientId) || this.appToWeb.has(clientId);
     }
 
+    private isAvailableTarget(clientId: ClientId): boolean {
+        const client = this.connections.get(clientId);
+        return (
+            !!client &&
+            client.ws.readyState === WebSocket.OPEN &&
+            !this.isBound(clientId)
+        );
+    }
+
     private isPaired(clientId: ClientId, targetId: ClientId): boolean {
         return (
             this.webToApp.get(clientId) === targetId ||
@@ -859,7 +903,15 @@ const handleFetch = (
     req: Request,
     server: Server<WSData>,
 ): Response | undefined => {
-    if (server.upgrade(req, { data: {} })) return;
+    const url = new URL(req.url);
+    const rawTargetId =
+        url.searchParams.get('targetId') ?? url.searchParams.get('tid');
+    const data: WSData =
+        rawTargetId === null
+            ? {}
+            : { targetId: rawTargetId.trim(), hasTargetId: true };
+
+    if (server.upgrade(req, { data })) return;
     return relay.json(426, {
         ok: false,
         error: 'websocket_required',
