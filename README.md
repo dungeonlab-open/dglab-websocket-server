@@ -532,7 +532,7 @@ V3 的所有业务消息都围绕这四个字段：
 
 ### 波形消息
 
-`type` 为 `clientMsg` 时，服务端会按配置定时向 APP 端发送 `pulse-` 消息。
+`type` 为 `clientMsg` 时，服务端会按配置把波形帧拆成多个 `pulse-` 包，定时向 APP 端发送。
 
 ```json
 {
@@ -558,12 +558,16 @@ V3 的所有业务消息都围绕这四个字段：
 
 同一控制端、同一通道有正在发送的波形时，新波形会覆盖旧波形，并先向 APP 端发送清除指令。
 
-发送节奏由环境变量控制：
+标准波形格式为 `A:[...]` 或 `B:[...]`，数组中的每个 16 位十六进制帧按 `100ms` 计算。服务端会把输入帧循环补齐或截断到 `time` 指定的总时长，然后按环境变量拆包发送：
 
 ```text
-发送次数 = DEFAULT_PUNISHMENT_TIME * time
+总帧数 = time * 10
+发送包数 = DEFAULT_PUNISHMENT_TIME * time
 发送间隔 = 1000 / DEFAULT_PUNISHMENT_TIME ms
+每包帧数 ≈ 10 / DEFAULT_PUNISHMENT_TIME
 ```
+
+如果 `DEFAULT_PUNISHMENT_TIME` 大于 `10`，服务端会按每帧最小 `100ms` 将有效发送频率限制为 `10` 次/秒。无法解析为标准波形数组的历史自定义字符串仍会按原始内容透传重复发送。
 
 应用层建议通过 `dglab-kit` 的 `sendPulse` 使用内置波形数据，由 SDK 负责序列化，避免手写十六进制帧导致 APP 无法解析。
 

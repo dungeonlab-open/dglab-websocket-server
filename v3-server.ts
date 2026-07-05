@@ -50,11 +50,23 @@ interface TimerTask {
     clientId: ClientId;
     targetId: ClientId;
     channel: ChannelLetter;
-    message: ProtocolMessage;
+    messages: ProtocolMessage[];
     targetWs: ServerWebSocket<WSData>;
     sourceWs: ServerWebSocket<WSData>;
     remaining: number;
+    nextIndex: number;
     timer?: Timer;
+}
+
+interface PulseSequence {
+    messages: ProtocolMessage[];
+    packetCount: number;
+    totalFrames?: number;
+    parsed: boolean;
+}
+
+interface ParsedPulseMessage {
+    frames: string[];
 }
 
 class V3SocketServer {
@@ -480,28 +492,33 @@ class V3SocketServer {
             data.time,
             DEFAULT_PUNISHMENT_DURATION,
         );
-        const totalSends = Math.max(1, DEFAULT_PUNISHMENT_TIME * time);
-        const intervalMs = 1000 / Math.max(1, DEFAULT_PUNISHMENT_TIME);
-        const pulseMessage: ProtocolMessage = {
-            type: 'msg',
-            clientId: data.clientId,
-            targetId: data.targetId,
-            message: `pulse-${data.message}`,
-        };
+        const sendsPerSecond = normalizeSendsPerSecond(
+            DEFAULT_PUNISHMENT_TIME,
+        );
+        const intervalMs = 1000 / sendsPerSecond;
+        const sequence = buildPulseSequence(
+            data,
+            channel.letter,
+            time,
+            sendsPerSecond,
+        );
 
         this.queuePulse(
             data.clientId,
             data.targetId,
             channel,
             target.ws,
-            pulseMessage,
-            totalSends,
+            sequence.messages,
             intervalMs,
             ws,
         );
         log(
             'info',
-            `[${data.clientId}] 波形消息已发送：通道${channel.letter}, 次数${totalSends}, 时长${time}s`,
+            `[${data.clientId}] 波形消息已发送：通道${channel.letter}, 包数${sequence.packetCount}, 时长${time}s${
+                sequence.parsed && sequence.totalFrames
+                    ? `, 总帧数${sequence.totalFrames}`
+                    : ', 原始格式透传'
+            }`,
         );
     }
 
@@ -553,8 +570,7 @@ class V3SocketServer {
         targetId: ClientId,
         channel: { letter: ChannelLetter; number: ChannelNumber },
         targetWs: ServerWebSocket<WSData>,
-        message: ProtocolMessage,
-        totalSends: number,
+        messages: ProtocolMessage[],
         intervalMs: number,
         sourceWs: ServerWebSocket<WSData>,
     ): void {
@@ -582,8 +598,7 @@ class V3SocketServer {
                     targetId,
                     channel.letter,
                     targetWs,
-                    message,
-                    totalSends,
+                    messages,
                     intervalMs,
                     sourceWs,
                 );
@@ -596,8 +611,7 @@ class V3SocketServer {
             targetId,
             channel.letter,
             targetWs,
-            message,
-            totalSends,
+            messages,
             intervalMs,
             sourceWs,
         );
@@ -608,24 +622,32 @@ class V3SocketServer {
         targetId: ClientId,
         channel: ChannelLetter,
         targetWs: ServerWebSocket<WSData>,
-        message: ProtocolMessage,
-        totalSends: number,
+        messages: ProtocolMessage[],
         intervalMs: number,
         sourceWs: ServerWebSocket<WSData>,
     ): void {
         const key = timerKey(clientId, channel);
+        const firstMessage = messages[0];
+        if (!firstMessage) {
+            log('warn', `[${key}] 波形消息为空，停止发送`);
+            this.notifyDone(sourceWs, clientId, targetId);
+            return;
+        }
+
         const task: TimerTask = {
             clientId,
             targetId,
             channel,
-            message,
+            messages,
             targetWs,
             sourceWs,
-            remaining: totalSends,
+            remaining: messages.length,
+            nextIndex: 0,
         };
 
-        this.send(targetWs, message);
+        this.sendPulsePacket(task, firstMessage);
         task.remaining -= 1;
+        task.nextIndex += 1;
         log('info', `[${key}] 消息发送中，剩余次数：${task.remaining}`);
 
         if (task.remaining <= 0) {
@@ -641,8 +663,17 @@ class V3SocketServer {
                 return;
             }
 
-            this.send(targetWs, message);
+            const message = task.messages[task.nextIndex];
+            if (!message) {
+                log('warn', `[${key}] 波形消息序列已耗尽，停止发送`);
+                this.clearTimer(clientId, channel);
+                this.notifyDone(sourceWs, clientId, targetId);
+                return;
+            }
+
+            this.sendPulsePacket(task, message);
             task.remaining -= 1;
+            task.nextIndex += 1;
             if (task.remaining <= 0) {
                 log('info', `[${key}] 消息发送完毕`);
                 this.clearTimer(clientId, channel);
@@ -651,6 +682,19 @@ class V3SocketServer {
         }, intervalMs);
 
         this.pulseTimers.set(key, task);
+    }
+
+    private sendPulsePacket(task: TimerTask, message: ProtocolMessage): void {
+        const key = timerKey(task.clientId, task.channel);
+        const packetIndex = task.nextIndex + 1;
+        const packetCount = task.messages.length;
+        const body = JSON.stringify(message);
+        if (this.send(task.targetWs, message)) {
+            log(
+                'info',
+                `[${key}] 实际发出包体 ${packetIndex}/${packetCount}: ${body}`,
+            );
+        }
     }
 
     private clearTimer(clientId: ClientId, channel: ChannelLetter): void {
@@ -762,8 +806,7 @@ class V3SocketServer {
     private sendToClient(clientId: ClientId, payload: ProtocolMessage): boolean {
         const client = this.connections.get(clientId);
         if (!client || client.ws.readyState !== WebSocket.OPEN) return false;
-        this.send(client.ws, payload);
-        return true;
+        return this.send(client.ws, payload);
     }
 
     private sendError(
@@ -792,13 +835,15 @@ class V3SocketServer {
             targetId?: string;
             message?: string;
         },
-    ): void {
-        if (ws.readyState !== WebSocket.OPEN) return;
+    ): boolean {
+        if (ws.readyState !== WebSocket.OPEN) return false;
         try {
             ws.send(JSON.stringify(payload));
+            return true;
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             log('error', `发送消息失败：${message}`);
+            return false;
         }
     }
 }
@@ -816,6 +861,97 @@ const normalizeChannel = (
     }
     if (normalized === 'a') return { letter: 'A', number: 1 };
     if (normalized === 'b') return { letter: 'B', number: 2 };
+};
+
+const buildPulseSequence = (
+    data: ProtocolMessage,
+    channel: ChannelLetter,
+    time: number,
+    sendsPerSecond: number,
+): PulseSequence => {
+    const packetCount = Math.max(1, time * sendsPerSecond);
+    const baseMessage = {
+        type: 'msg',
+        clientId: data.clientId,
+        targetId: data.targetId,
+    };
+    const parsed = parsePulseMessage(data.message);
+
+    if (!parsed) {
+        return {
+            messages: Array.from({ length: packetCount }, () => ({
+                ...baseMessage,
+                message: `pulse-${data.message}`,
+            })),
+            packetCount,
+            parsed: false,
+        };
+    }
+
+    const totalFrames = Math.max(1, time * 10);
+    const fittedFrames = fitFramesToLength(parsed.frames, totalFrames);
+    const chunks = splitFrames(fittedFrames, packetCount);
+    const messages = chunks.map((frames) => ({
+        ...baseMessage,
+        message: `pulse-${channel}:${JSON.stringify(frames)}`,
+    }));
+
+    return {
+        messages,
+        packetCount: messages.length,
+        totalFrames,
+        parsed: true,
+    };
+};
+
+const parsePulseMessage = (message: string): ParsedPulseMessage | undefined => {
+    const separatorIndex = message.indexOf(':');
+    if (separatorIndex <= 0) return;
+
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(message.slice(separatorIndex + 1));
+    } catch {
+        return;
+    }
+
+    if (
+        !Array.isArray(parsed) ||
+        parsed.length === 0 ||
+        !parsed.every(
+            (item) =>
+                typeof item === 'string' && /^[0-9a-fA-F]{16}$/.test(item),
+        )
+    ) {
+        return;
+    }
+
+    return {
+        frames: parsed.map((item) => item.toUpperCase()),
+    };
+};
+
+const fitFramesToLength = (frames: string[], totalFrames: number): string[] => {
+    const firstFrame = frames[0];
+    if (firstFrame === undefined) return [];
+
+    return Array.from(
+        { length: totalFrames },
+        (_, index) => frames[index % frames.length] ?? firstFrame,
+    );
+};
+
+const splitFrames = (frames: string[], packetCount: number): string[][] =>
+    Array.from({ length: packetCount }, (_, index) => {
+        const start = Math.floor((index * frames.length) / packetCount);
+        const end = Math.floor(((index + 1) * frames.length) / packetCount);
+        return frames.slice(start, end);
+    }).filter((chunk) => chunk.length > 0);
+
+const normalizeSendsPerSecond = (value: number): number => {
+    const normalized = Math.trunc(value);
+    if (!Number.isFinite(normalized) || normalized < 1) return 1;
+    return Math.min(normalized, 10);
 };
 
 const normalizeNumber = (value: unknown, fallback: number): number => {
