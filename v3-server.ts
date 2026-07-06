@@ -87,9 +87,11 @@ class V3SocketServer {
         const clientId = crypto.randomUUID();
         const targetId = ws.data.targetId?.trim() ?? '';
 
+        log('debug', targetId);
+
         if (ws.data.hasTargetId && !this.isAvailableTarget(targetId)) {
             log('warn', `拒绝连接：无效 targetId=${targetId}`);
-            ws.close(CLOSE_INVALID_TARGET_ID, 'invalid_target_id');
+            this.closeInvalidTarget(ws, clientId, targetId);
             return;
         }
 
@@ -118,7 +120,7 @@ class V3SocketServer {
                 );
                 this.connections.delete(clientId);
                 this.wsToClientId.delete(ws);
-                ws.close(CLOSE_INVALID_TARGET_ID, 'invalid_target_id');
+                this.closeInvalidTarget(ws, clientId, targetId);
                 return;
             }
 
@@ -827,6 +829,15 @@ class V3SocketServer {
         });
     }
 
+    private closeInvalidTarget(
+        ws: ServerWebSocket<WSData>,
+        clientId: ClientId,
+        targetId: ClientId,
+    ): void {
+        this.sendError(ws, clientId, targetId, String(CLOSE_INVALID_TARGET_ID));
+        ws.close(CLOSE_INVALID_TARGET_ID, 'invalid_target_id');
+    }
+
     private send(
         ws: ServerWebSocket<WSData>,
         payload: {
@@ -1041,7 +1052,7 @@ const handleFetch = (
 ): Response | undefined => {
     const url = new URL(req.url);
     const rawTargetId =
-        url.searchParams.get('targetId') ?? url.searchParams.get('tid');
+        url.searchParams.get('targetId') || url.searchParams.get('tid') || url.pathname.slice(1).trim() || null;
     const data: WSData =
         rawTargetId === null
             ? {}
