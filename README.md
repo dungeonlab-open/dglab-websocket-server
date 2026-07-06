@@ -134,7 +134,7 @@ V4 的 `data` 是业务数据透传层。服务端只关心外层的 `type`、`c
 
 ### V4 二维码
 
-DG-LAB 4 APP 的 Socket 控制二维码可以由控制方 `targetId` 拼接生成：
+DG-LAB 4 APP 的 Socket 控制 V4 二维码可以由控制方 `targetId` 拼接生成：
 
 ```ts
 const wsUrl = `wss://your-domain.example/ws?tid=${targetId}`;
@@ -597,7 +597,14 @@ APP 端回传的 `message` 以 `feedback` 或 `strength` 开头时，服务端�
 
 ### V3 二维码
 
-旧协议通常需要把 WebSocket 地址和控制端 ID 交给 APP。不同 APP 版本的二维码格式可能不同，建议优先通过 `dglab-kit` 构造连接；如果手动拼接二维码，需要确认 APP 端实际要求的 URL 片段和 WebSocket 地址格式。
+DG-LAB 4 APP 的 Socket 控制 V3 二维码可以由控制方 `targetId` 拼接生成：
+
+```ts
+const wsUrl = `wss://your-domain.example/${targetId}`;
+const qrcode = `https://www.dungeon-lab.com/app-download.php#DGLAB-SOCKET#${encodeURIComponent(wsUrl)}`;
+```
+
+本地开发可以使用 `ws://127.0.0.1:9999/...` 测试；公网或 HTTPS 页面中通常需要部署为 `wss://`。
 
 ### 心跳
 
