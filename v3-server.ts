@@ -172,10 +172,6 @@ class V3SocketServer {
             this.handleBind(ws, data);
             return;
         }
-        if (isAppReportMessage(data.message)) {
-            this.forwardMessage(ws, data);
-            return;
-        }
         if (routeType === 1 || routeType === 2 || routeType === 3) {
             this.handleStrengthAdjust(ws, data, routeType);
             return;
@@ -189,6 +185,10 @@ class V3SocketServer {
             return;
         }
         if (data.type === 'heartbeat') {
+            return;
+        }
+        if (isAppReportMessage(data.message)) {
+            this.forwardMessage(ws, data);
             return;
         }
         this.forwardMessage(ws, data);
@@ -207,6 +207,7 @@ class V3SocketServer {
 
         const pairedId = this.pairedId(clientId);
         const webId = this.webIdFor(clientId);
+        const appId = webId ? this.webToApp.get(webId) : undefined;
         if (webId) this.clearClientTimers(webId);
         this.unpair(clientId);
 
@@ -216,8 +217,8 @@ class V3SocketServer {
             if (pairedClient?.ws.readyState === WebSocket.OPEN) {
                 this.send(pairedClient.ws, {
                     type: 'break',
-                    clientId: pairedId,
-                    targetId: clientId,
+                    clientId: webId ?? pairedId,
+                    targetId: appId ?? clientId,
                     message: '209',
                 });
                 pairedClient.ws.close(1000, 'partner_disconnected');
@@ -737,6 +738,10 @@ class V3SocketServer {
         if (webId === appId) return { ok: false, code: '401' };
         if (!this.connections.has(webId) || !this.connections.has(appId)) {
             return { ok: false, code: '401' };
+        }
+        if (this.isPaired(webId, appId)) {
+            log('debug', `配对已存在，兼容重复绑定：${webId} ↔ ${appId}`);
+            return { ok: true, code: '200' };
         }
         if (this.isBound(webId) || this.isBound(appId)) {
             return { ok: false, code: '400' };
