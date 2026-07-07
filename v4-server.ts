@@ -12,6 +12,7 @@ const CLOSE_CONTROLLER_DISCONNECTED = 4000;
 const CLOSE_CONTROLLER_NOT_FOUND = 4001;
 const CLOSE_IDLE_TIMEOUT = 4002;
 const ACTIVE_LOG_LEVEL = logLevelFromEnv();
+const CLIENT_ID_BYTES = 4;
 
 interface WSData {
     tid?: string;
@@ -159,9 +160,9 @@ class RelayServer {
     }
 
     onOpen(ws: ServerWebSocket<WSData>): void {
-        const clientId = Bun.randomUUIDv7();
+        const clientId = this.createClientId();
         const secret = Bun.randomUUIDv7();
-        this.sendFrame(ws, { type: 'hello', clientId, secret });
+        this.sendFrame(ws, { type: 'hello', clientId, apikey: secret, secret });
 
         this.sockets.add(ws);
         this.wsToClientId.set(ws, clientId);
@@ -184,6 +185,7 @@ class RelayServer {
             log('warn', `WS JSON无效 连接=${this.clientIdOf(ws)}`);
             return;
         }
+        if (this.handlePingMessage(ws, parsed)) return;
         if (!isMessageFrame(parsed)) {
             log(
                 'debug',
@@ -301,6 +303,30 @@ class RelayServer {
                 `被控方断开 被控方=${clientId} 控制方=${this.clientIdOf(controllerWs)} 码=${code} 原因=${reason || '-'}`,
             );
         }
+    }
+
+    private handlePingMessage(
+        ws: ServerWebSocket<WSData>,
+        message: unknown,
+    ): boolean {
+        if (!isJsonObject(message)) return false;
+        if (message.type === 'pong') return true;
+        if (message.type !== 'ping') return false;
+
+        this.sendFrame(ws, { type: 'pong', ts: Date.now() });
+        return true;
+    }
+
+    private createClientId(): string {
+        const bytes = new Uint8Array(CLIENT_ID_BYTES);
+        let clientId: string;
+        do {
+            crypto.getRandomValues(bytes);
+            clientId = Array.from(bytes, (byte) =>
+                byte.toString(16).padStart(2, '0'),
+            ).join('');
+        } while ([...this.wsToClientId.values()].includes(clientId));
+        return clientId;
     }
 
     private attachController(
@@ -533,7 +559,8 @@ const handleFetch = async (
 ): Promise<Response | undefined> => {
     const url = new URL(req.url);
 
-    const tid = url.searchParams.get('tid') ?? undefined;
+    const tid =
+        url.searchParams.get('targetId') ?? url.searchParams.get('tid') ?? undefined;
     if (server.upgrade(req, { data: { tid } })) {
         log(
             'debug',
