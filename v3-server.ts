@@ -176,6 +176,10 @@ class V3SocketServer {
             this.handleBind(ws, data);
             return;
         }
+        if (isAppReportMessage(data.message)) {
+            this.forwardMessage(ws, data);
+            return;
+        }
         if (routeType === 1 || routeType === 2 || routeType === 3) {
             this.handleStrengthAdjust(ws, data, routeType);
             return;
@@ -189,10 +193,6 @@ class V3SocketServer {
             return;
         }
         if (data.type === 'heartbeat') {
-            return;
-        }
-        if (isAppReportMessage(data.message)) {
-            this.forwardMessage(ws, data);
             return;
         }
         this.forwardMessage(ws, data);
