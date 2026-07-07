@@ -33,6 +33,19 @@ interface HttpMessageFrame {
     data?: unknown;
 }
 
+interface RpcRequest {
+    t: 'req';
+    reqId: string;
+    m: string;
+}
+
+interface RpcResponse {
+    t: 'resp';
+    reqId: string;
+    result?: unknown;
+    error?: string;
+}
+
 interface PendingEntry {
     controllerWs: ServerWebSocket<WSData>;
     clientId: string;
@@ -133,9 +146,9 @@ class RelayServer {
 
     describeData(data: unknown): string {
         if (!isJsonObject(data)) return '操作=- 请求=-';
-        const op = typeof data.op === 'string' ? data.op : '-';
-        const requestId = typeof data.requestId === 'string' ? data.requestId : '-';
-        return `操作=${op} 请求=${requestId}`;
+        const op = typeof data.m === 'string' ? data.m : '-';
+        const reqId = typeof data.reqId === 'string' ? data.reqId : '-';
+        return `操作=${op} 请求=${reqId}`;
     }
 
     json(status: number, payload: unknown): Response {
@@ -260,7 +273,7 @@ class RelayServer {
             const clients = this.controlledClients.get(ws);
             this.controlledClients.delete(ws);
             this.cancelIdleTimer(ws);
-            this.rejectPendingForController(ws, new Error('控制器断开'));
+            this.rejectPendingForController(ws, new Error('controller_disconnected'));
 
             if (clients) {
                 for (const [cId, cWs] of clients) {
@@ -288,7 +301,7 @@ class RelayServer {
             this.rejectPendingForClient(
                 controllerWs,
                 clientId,
-                new Error('被控方断开'),
+                new Error('client_disconnected'),
             );
 
             if (controllerWs.readyState === WebSocket.OPEN) {
@@ -413,14 +426,19 @@ class RelayServer {
         clientId: string,
         data: unknown,
     ) {
-        const requestId = getRequestId(data);
-        if (requestId === undefined || requestId === false) return;
+        if (!isRpcResponse(data)) return;
+
+        const requestId = data.reqId;
         const key = this.requestKey(controllerWs, clientId, requestId);
         const entry = this.pendingRequests.get(key);
         if (entry) {
             clearTimeout(entry.timer);
             this.pendingRequests.delete(key);
-            entry.finish(200, { type: 'message', clientId, data });
+            if (typeof data.error === 'string') {
+                entry.finish(200, { ok: false, error: data.error });
+            } else {
+                entry.finish(200, { ok: true, result: data.result });
+            }
             log(
                 'info',
                 `HTTP请求完成 控制方=${this.clientIdOf(controllerWs)} 被控方=${clientId} 请求=${requestId}`,
@@ -483,10 +501,20 @@ const isHttpMessageFrame = (value: unknown): value is HttpMessageFrame =>
     typeof value.clientId === 'string' &&
     value.clientId.length > 0;
 
-const getRequestId = (data: unknown): string | undefined | false => {
-    if (!isJsonObject(data) || data.requestId === undefined) return undefined;
-    return typeof data.requestId === 'string' ? data.requestId : false;
-};
+const isRpcRequest = (data: unknown): data is RpcRequest =>
+    isJsonObject(data) &&
+    data.t === 'req' &&
+    typeof data.reqId === 'string' &&
+    data.reqId.length > 0 &&
+    typeof data.m === 'string' &&
+    data.m.length > 0;
+
+const isRpcResponse = (data: unknown): data is RpcResponse =>
+    isJsonObject(data) &&
+    data.t === 'resp' &&
+    typeof data.reqId === 'string' &&
+    data.reqId.length > 0 &&
+    ('result' in data || typeof data.error === 'string');
 
 const describeFrameType = (value: unknown): string => {
     if (!isJsonObject(value)) return '-';
@@ -601,14 +629,14 @@ const handleFetch = async (
     }
 
     const { clientId, data } = body;
-    const requestId = getRequestId(data);
-    if (requestId === false) {
+    if (!isRpcRequest(data)) {
         log(
             'warn',
-            `HTTP请求ID无效 控制方=${relay.clientIdOf(controllerWs)} 被控方=${clientId}`,
+            `HTTP RPC请求无效 控制方=${relay.clientIdOf(controllerWs)} 被控方=${clientId}`,
         );
         return relay.json(400, { ok: false, error: 'bad_request' });
     }
+    const requestId = data.reqId;
 
     const clientWs = relay.controlledClient(controllerWs, clientId);
     if (!clientWs) {
@@ -617,15 +645,6 @@ const handleFetch = async (
             `HTTP被控方不存在 控制方=${relay.clientIdOf(controllerWs)} 被控方=${clientId}`,
         );
         return relay.json(404, { ok: false, error: 'client_not_found' });
-    }
-
-    if (requestId === undefined) {
-        relay.sendFrame(clientWs, { type: 'message', data });
-        log(
-            'info',
-            `HTTP转发 控制方=${relay.clientIdOf(controllerWs)} 被控方=${clientId} ${relay.describeData(data)}`,
-        );
-        return relay.json(200, { ok: true });
     }
 
     if (relay.hasPendingRequest(controllerWs, clientId, requestId)) {
