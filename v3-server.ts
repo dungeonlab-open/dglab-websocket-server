@@ -2,6 +2,7 @@ import type { Server, ServerWebSocket } from 'bun';
 
 const PORT = numberFromEnv('PORT', 9999);
 const HEARTBEAT_MS = numberFromEnv('HEARTBEAT_INTERVAL', 60_000);
+const IDLE_TIMEOUT_MS = numberFromEnv('IDLE_TIMEOUT', 5 * 60_000);
 const DEFAULT_PUNISHMENT_TIME = numberFromEnv('DEFAULT_PUNISHMENT_TIME', 1);
 const DEFAULT_PUNISHMENT_DURATION = numberFromEnv(
     'DEFAULT_PUNISHMENT_DURATION',
@@ -28,6 +29,7 @@ interface ClientEntry {
     ws: ServerWebSocket<WSData>;
     createdAt: Date;
     lastHeartbeat: Date;
+    idleTimer?: Timer;
 }
 
 interface ProtocolMessage {
@@ -103,6 +105,7 @@ class V3SocketServer {
             lastHeartbeat: new Date(),
         });
         this.wsToClientId.set(ws, clientId);
+        this.startIdleTimer(clientId);
 
         this.send(ws, {
             type: 'bind',
@@ -118,6 +121,7 @@ class V3SocketServer {
                     'warn',
                     `拒绝连接：targetId=${targetId} appId=${clientId} code=${result.code}`,
                 );
+                this.cancelIdleTimer(clientId);
                 this.connections.delete(clientId);
                 this.wsToClientId.delete(ws);
                 this.closeInvalidTarget(ws, clientId, targetId);
@@ -202,6 +206,7 @@ class V3SocketServer {
         const clientId = this.wsToClientId.get(ws);
         if (!clientId) return;
 
+        this.cancelIdleTimer(clientId);
         this.wsToClientId.delete(ws);
         this.connections.delete(clientId);
 
@@ -251,6 +256,40 @@ class V3SocketServer {
             }
         }, HEARTBEAT_MS);
         log('info', `心跳启动 interval=${HEARTBEAT_MS}ms`);
+    }
+
+    private startIdleTimer(clientId: ClientId): void {
+        this.cancelIdleTimer(clientId);
+        const client = this.connections.get(clientId);
+        if (!client) return;
+
+        client.idleTimer = setTimeout(() => {
+            this.closeIfUnpaired(clientId);
+        }, IDLE_TIMEOUT_MS);
+        log('debug', `未配对超时计时开始：${clientId} timeout=${IDLE_TIMEOUT_MS}ms`);
+    }
+
+    private cancelIdleTimer(clientId: ClientId): void {
+        const client = this.connections.get(clientId);
+        if (!client?.idleTimer) return;
+
+        clearTimeout(client.idleTimer);
+        client.idleTimer = undefined;
+    }
+
+    private closeIfUnpaired(clientId: ClientId): void {
+        const client = this.connections.get(clientId);
+        if (!client || client.ws.readyState !== WebSocket.OPEN) return;
+        if (this.isBound(clientId)) return;
+
+        this.send(client.ws, {
+            type: 'error',
+            clientId,
+            targetId: '',
+            message: 'idle_timeout',
+        });
+        client.ws.close(1000, 'idle_timeout');
+        log('warn', `未配对连接超时关闭：${clientId}`);
     }
 
     json(status: number, payload: unknown): Response {
@@ -749,6 +788,8 @@ class V3SocketServer {
 
         this.webToApp.set(webId, appId);
         this.appToWeb.set(appId, webId);
+        this.cancelIdleTimer(webId);
+        this.cancelIdleTimer(appId);
         log('info', `配对成功：${webId} ↔ ${appId}`);
         return { ok: true, code: '200' };
     }

@@ -98,7 +98,7 @@ bun run dev:v3
 | --- | --- | --- |
 | `PORT` | V4: `9998` / V3: `9999` | 服务监听端口 |
 | `HEARTBEAT_INTERVAL` | V4: `30000` / V3: `60000` | 心跳发送间隔，单位 ms |
-| `IDLE_TIMEOUT` | `300000` | V4 控制方无被控端接入时的空闲断开时间，单位 ms |
+| `IDLE_TIMEOUT` | `300000` | V3 未配对连接 / V4 控制方无被控端接入时的空闲断开时间，单位 ms |
 | `HTTP_TIMEOUT` | `30000` | V4 HTTP 请求等待被控端响应的超时时间，单位 ms |
 | `MESSAGE_PATHS` | `/message,/v4/message` | V4 HTTP 消息接口路径，多个路径使用英文逗号分隔 |
 | `DEFAULT_PUNISHMENT_TIME` | `1` | V3 波形消息每秒发送次数 |
