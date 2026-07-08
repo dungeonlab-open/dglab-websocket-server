@@ -2,6 +2,8 @@ import type { Server, ServerWebSocket } from 'bun';
 
 const PORT = numberFromEnv('PORT', 9998);
 const HEARTBEAT_MS = numberFromEnv('HEARTBEAT_INTERVAL', 30_000);
+const WS_PING_MS = numberFromEnv('WS_PING_INTERVAL', 10_000);
+const MAX_MISSED_WS_PONGS = numberFromEnv('MAX_MISSED_WS_PONGS', 3);
 const IDLE_TIMEOUT_MS = numberFromEnv('IDLE_TIMEOUT', 5 * 60_000);
 const HTTP_TIMEOUT_MS = numberFromEnv('HTTP_TIMEOUT', 30_000);
 const MESSAGE_PATHS = pathsFromEnv('MESSAGE_PATHS', [
@@ -70,7 +72,9 @@ class RelayServer {
     >();
     private idleTimers = new Map<ServerWebSocket<WSData>, Timer>();
     private pendingRequests = new Map<string, PendingEntry>();
+    private missedWsPongs = new Map<ServerWebSocket<WSData>, number>();
     private heartbeatTimer?: Timer;
+    private wsPingTimer?: Timer;
 
     constructor(port = PORT) {
         this.port = port;
@@ -82,6 +86,11 @@ class RelayServer {
             () => this.broadcastHeartbeat(),
             HEARTBEAT_MS,
         );
+    }
+
+    startWsPing(): void {
+        if (this.wsPingTimer) return;
+        this.wsPingTimer = setInterval(() => this.pingConnections(), WS_PING_MS);
     }
 
     controllerByApiKey(apiKey: string): ServerWebSocket<WSData> | undefined {
@@ -172,6 +181,25 @@ class RelayServer {
         }
     }
 
+    private pingConnections(): void {
+        for (const ws of this.sockets) {
+            if (ws.readyState !== WebSocket.OPEN) continue;
+
+            const missed = this.missedWsPongs.get(ws) ?? 0;
+            if (missed >= MAX_MISSED_WS_PONGS) {
+                log(
+                    'warn',
+                    `WS探活超时 连接=${this.clientIdOf(ws)} 未响应=${missed}`,
+                );
+                ws.terminate();
+                continue;
+            }
+
+            this.missedWsPongs.set(ws, missed + 1);
+            ws.ping();
+        }
+    }
+
     onOpen(ws: ServerWebSocket<WSData>): void {
         const clientId = this.createClientId();
         const secret = Bun.randomUUIDv7();
@@ -179,6 +207,7 @@ class RelayServer {
 
         this.sockets.add(ws);
         this.wsToClientId.set(ws, clientId);
+        this.missedWsPongs.set(ws, 0);
 
         if (ws.data.tid) {
             this.attachClient(ws, clientId, ws.data.tid);
@@ -258,8 +287,13 @@ class RelayServer {
         }
     }
 
+    onPong(ws: ServerWebSocket<WSData>): void {
+        this.missedWsPongs.set(ws, 0);
+    }
+
     onClose(ws: ServerWebSocket<WSData>, code: number, reason: string): void {
         this.sockets.delete(ws);
+        this.missedWsPongs.delete(ws);
         const clientId = this.wsToClientId.get(ws);
         this.wsToClientId.delete(ws);
 
@@ -674,9 +708,11 @@ Bun.serve<WSData>({
         data: {} as WSData,
         open: (ws) => relay.onOpen(ws),
         message: (ws, msg) => relay.onMessage(ws, msg),
+        pong: (ws) => relay.onPong(ws),
         close: (ws, code, reason) => relay.onClose(ws, code, reason),
     },
 });
 
 relay.startHeartbeat();
+relay.startWsPing();
 log('info', `服务启动 端口=${relay.port}`);
