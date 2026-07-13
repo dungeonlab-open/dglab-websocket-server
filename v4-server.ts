@@ -5,11 +5,7 @@ const HEARTBEAT_MS = numberFromEnv('HEARTBEAT_INTERVAL', 30_000);
 const WS_PING_MS = numberFromEnv('WS_PING_INTERVAL', 10_000);
 const MAX_MISSED_WS_PONGS = numberFromEnv('MAX_MISSED_WS_PONGS', 3);
 const IDLE_TIMEOUT_MS = numberFromEnv('IDLE_TIMEOUT', 5 * 60_000);
-const HTTP_TIMEOUT_MS = numberFromEnv('HTTP_TIMEOUT', 30_000);
-const MESSAGE_PATHS = pathsFromEnv('MESSAGE_PATHS', [
-    '/message',
-    '/v4/message',
-]);
+const PREFIX = prefixFromEnv('PREFIX', '/');
 const CLOSE_CONTROLLER_DISCONNECTED = 4000;
 const CLOSE_CONTROLLER_NOT_FOUND = 4001;
 const CLOSE_IDLE_TIMEOUT = 4002;
@@ -29,39 +25,11 @@ interface MessageFrame {
     data?: unknown;
 }
 
-interface HttpMessageFrame {
-    type: 'message';
-    clientId: string;
-    data?: unknown;
-}
-
-interface RpcRequest {
-    t: 'req';
-    reqId: string;
-    m: string;
-}
-
-interface RpcResponse {
-    t: 'resp';
-    reqId: string;
-    result?: unknown;
-    error?: string;
-}
-
-interface PendingEntry {
-    controllerWs: ServerWebSocket<WSData>;
-    clientId: string;
-    timer: Timer;
-    finish: (status: number, payload: unknown) => void;
-}
-
 class RelayServer {
     readonly port: number;
     private sockets = new Set<ServerWebSocket<WSData>>();
     private wsToClientId = new Map<ServerWebSocket<WSData>, string>();
     private controllersById = new Map<string, ServerWebSocket<WSData>>();
-    private controllerBySecret = new Map<string, ServerWebSocket<WSData>>();
-    private controllerWsToSecret = new Map<ServerWebSocket<WSData>, string>();
     private controlledClients = new Map<
         ServerWebSocket<WSData>,
         Map<string, ServerWebSocket<WSData>>
@@ -71,7 +39,6 @@ class RelayServer {
         ServerWebSocket<WSData>
     >();
     private idleTimers = new Map<ServerWebSocket<WSData>, Timer>();
-    private pendingRequests = new Map<string, PendingEntry>();
     private missedWsPongs = new Map<ServerWebSocket<WSData>, number>();
     private heartbeatTimer?: Timer;
     private wsPingTimer?: Timer;
@@ -93,58 +60,6 @@ class RelayServer {
         this.wsPingTimer = setInterval(() => this.pingConnections(), WS_PING_MS);
     }
 
-    controllerByApiKey(apiKey: string): ServerWebSocket<WSData> | undefined {
-        const controllerWs = this.controllerBySecret.get(apiKey);
-        if (controllerWs?.readyState === WebSocket.OPEN) return controllerWs;
-    }
-
-    controlledClient(
-        controllerWs: ServerWebSocket<WSData>,
-        clientId: string,
-    ): ServerWebSocket<WSData> | undefined {
-        const clientWs = this.controlledClients.get(controllerWs)?.get(clientId);
-        if (clientWs?.readyState === WebSocket.OPEN) return clientWs;
-    }
-
-    hasPendingRequest(
-        controllerWs: ServerWebSocket<WSData>,
-        clientId: string,
-        requestId: string,
-    ): boolean {
-        return this.pendingRequests.has(
-            this.requestKey(controllerWs, clientId, requestId),
-        );
-    }
-
-    waitPendingRequest(
-        controllerWs: ServerWebSocket<WSData>,
-        clientId: string,
-        requestId: string,
-    ): Promise<Response> {
-        const key = this.requestKey(controllerWs, clientId, requestId);
-        return new Promise<Response>((resolve) => {
-            const timer = setTimeout(() => {
-                this.pendingRequests.delete(key);
-                log(
-                    'warn',
-                    `HTTP等待超时 控制方=${this.clientIdOf(controllerWs)} 被控方=${clientId} 请求=${requestId}`,
-                );
-                resolve(this.json(504, { ok: false, error: 'request_timeout' }));
-            }, HTTP_TIMEOUT_MS);
-
-            this.pendingRequests.set(key, {
-                controllerWs,
-                clientId,
-                timer,
-                finish: (status, payload) => {
-                    clearTimeout(timer);
-                    this.pendingRequests.delete(key);
-                    resolve(this.json(status, payload));
-                },
-            });
-        });
-    }
-
     sendFrame(ws: ServerWebSocket<WSData>, payload: JsonObject): void {
         ws.send(JSON.stringify(payload));
     }
@@ -158,19 +73,6 @@ class RelayServer {
         const op = typeof data.m === 'string' ? data.m : '-';
         const reqId = typeof data.reqId === 'string' ? data.reqId : '-';
         return `操作=${op} 请求=${reqId}`;
-    }
-
-    json(status: number, payload: unknown): Response {
-        const headers: Record<string, string> = {
-            'access-control-allow-origin': '*',
-            'access-control-allow-methods': 'POST, OPTIONS',
-            'access-control-allow-headers': 'content-type, apikey, x-apikey',
-        };
-        if (payload === undefined) {
-            return new Response(null, { status, headers });
-        }
-        headers['content-type'] = 'application/json; charset=utf-8';
-        return new Response(JSON.stringify(payload), { status, headers });
     }
 
     private broadcastHeartbeat(): void {
@@ -202,8 +104,7 @@ class RelayServer {
 
     onOpen(ws: ServerWebSocket<WSData>): void {
         const clientId = this.createClientId();
-        const secret = Bun.randomUUIDv7();
-        this.sendFrame(ws, { type: 'hello', clientId, apikey: secret, secret });
+        this.sendFrame(ws, { type: 'hello', clientId });
 
         this.sockets.add(ws);
         this.wsToClientId.set(ws, clientId);
@@ -212,7 +113,7 @@ class RelayServer {
         if (ws.data.tid) {
             this.attachClient(ws, clientId, ws.data.tid);
         } else {
-            this.attachController(ws, clientId, secret);
+            this.attachController(ws, clientId);
         }
     }
 
@@ -277,7 +178,6 @@ class RelayServer {
                 clientId,
                 data: msg.data,
             });
-            this.resolvePending(controllerWs, clientId, msg.data);
             log(
                 'info',
                 `WS上报 被控方=${clientId} 控制方=${this.clientIdOf(controllerWs)} ${this.describeData(msg.data)}`,
@@ -301,13 +201,9 @@ class RelayServer {
 
         if (this.controllersById.has(clientId)) {
             this.controllersById.delete(clientId);
-            const secret = this.controllerWsToSecret.get(ws);
-            if (secret) this.controllerBySecret.delete(secret);
-            this.controllerWsToSecret.delete(ws);
             const clients = this.controlledClients.get(ws);
             this.controlledClients.delete(ws);
             this.cancelIdleTimer(ws);
-            this.rejectPendingForController(ws, new Error('controller_disconnected'));
 
             if (clients) {
                 for (const [cId, cWs] of clients) {
@@ -332,11 +228,6 @@ class RelayServer {
             this.clientToController.delete(ws);
             const clients = this.controlledClients.get(controllerWs);
             clients?.delete(clientId);
-            this.rejectPendingForClient(
-                controllerWs,
-                clientId,
-                new Error('client_disconnected'),
-            );
 
             if (controllerWs.readyState === WebSocket.OPEN) {
                 this.sendFrame(controllerWs, {
@@ -379,11 +270,8 @@ class RelayServer {
     private attachController(
         ws: ServerWebSocket<WSData>,
         clientId: string,
-        secret: string,
     ) {
         this.controllersById.set(clientId, ws);
-        this.controllerBySecret.set(secret, ws);
-        this.controllerWsToSecret.set(ws, secret);
         this.controlledClients.set(ws, new Map());
         this.startIdleTimer(ws);
         log('info', `控制方连接 控制方=${clientId}`);
@@ -455,73 +343,6 @@ class RelayServer {
         }
     }
 
-    private resolvePending(
-        controllerWs: ServerWebSocket<WSData>,
-        clientId: string,
-        data: unknown,
-    ) {
-        if (!isRpcResponse(data)) return;
-
-        const requestId = data.reqId;
-        const key = this.requestKey(controllerWs, clientId, requestId);
-        const entry = this.pendingRequests.get(key);
-        if (entry) {
-            clearTimeout(entry.timer);
-            this.pendingRequests.delete(key);
-            if (typeof data.error === 'string') {
-                entry.finish(200, { ok: false, error: data.error });
-            } else {
-                entry.finish(200, { ok: true, result: data.result });
-            }
-            log(
-                'info',
-                `HTTP请求完成 控制方=${this.clientIdOf(controllerWs)} 被控方=${clientId} 请求=${requestId}`,
-            );
-        }
-    }
-
-    private rejectPendingForController(
-        controllerWs: ServerWebSocket<WSData>,
-        err: Error,
-    ) {
-        for (const [key, entry] of this.pendingRequests) {
-            if (entry.controllerWs !== controllerWs) continue;
-            clearTimeout(entry.timer);
-            this.pendingRequests.delete(key);
-            entry.finish(504, { ok: false, error: err.message });
-            log(
-                'warn',
-                `HTTP请求中断 控制方=${this.clientIdOf(controllerWs)} 被控方=${entry.clientId} 原因=${err.message}`,
-            );
-        }
-    }
-
-    private rejectPendingForClient(
-        controllerWs: ServerWebSocket<WSData>,
-        clientId: string,
-        err: Error,
-    ) {
-        for (const [key, entry] of this.pendingRequests) {
-            if (entry.controllerWs !== controllerWs || entry.clientId !== clientId)
-                continue;
-            clearTimeout(entry.timer);
-            this.pendingRequests.delete(key);
-            entry.finish(504, { ok: false, error: err.message });
-            log(
-                'warn',
-                `HTTP请求中断 控制方=${this.clientIdOf(controllerWs)} 被控方=${clientId} 原因=${err.message}`,
-            );
-        }
-    }
-
-    private requestKey(
-        controllerWs: ServerWebSocket<WSData>,
-        clientId: string,
-        requestId: string,
-    ) {
-        const cid = this.wsToClientId.get(controllerWs) ?? '?';
-        return `${cid}\u0000${clientId}\u0000${requestId}`;
-    }
 }
 
 const isJsonObject = (value: unknown): value is JsonObject =>
@@ -529,26 +350,6 @@ const isJsonObject = (value: unknown): value is JsonObject =>
 
 const isMessageFrame = (value: unknown): value is MessageFrame =>
     isJsonObject(value) && value.type === 'message';
-
-const isHttpMessageFrame = (value: unknown): value is HttpMessageFrame =>
-    isMessageFrame(value) &&
-    typeof value.clientId === 'string' &&
-    value.clientId.length > 0;
-
-const isRpcRequest = (data: unknown): data is RpcRequest =>
-    isJsonObject(data) &&
-    data.t === 'req' &&
-    typeof data.reqId === 'string' &&
-    data.reqId.length > 0 &&
-    typeof data.m === 'string' &&
-    data.m.length > 0;
-
-const isRpcResponse = (data: unknown): data is RpcResponse =>
-    isJsonObject(data) &&
-    data.t === 'resp' &&
-    typeof data.reqId === 'string' &&
-    data.reqId.length > 0 &&
-    ('result' in data || typeof data.error === 'string');
 
 const describeFrameType = (value: unknown): string => {
     if (!isJsonObject(value)) return '-';
@@ -560,16 +361,11 @@ function numberFromEnv(name: string, fallback: number): number {
     return Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
-function pathsFromEnv(name: string, fallback: string[]): Set<string> {
-    const rawValue = Bun.env[name];
-    if (!rawValue) return new Set(fallback);
-
-    const paths = rawValue
-        .split(',')
-        .map((path) => path.trim())
-        .filter((path) => path.length > 0 && path.startsWith('/'));
-
-    return new Set(paths.length > 0 ? paths : fallback);
+function prefixFromEnv(name: string, fallback: string): string {
+    const value = Bun.env[name]?.trim();
+    if (!value) return fallback;
+    const prefixed = value.startsWith('/') ? value : `/${value}`;
+    return prefixed.length > 1 ? prefixed.replace(/\/+$/, '') : prefixed;
 }
 
 function logLevelFromEnv(): LogLevel {
@@ -614,15 +410,20 @@ const log = (level: LogLevel, message: string): void => {
     console.log(line);
 };
 
-const handleFetch = async (
-    relay: RelayServer,
+const handleFetch = (
     req: Request,
     server: Server<WSData>,
-): Promise<Response | undefined> => {
+): Response | undefined => {
     const url = new URL(req.url);
 
+    if (url.pathname !== PREFIX) {
+        return new Response('Not Found', { status: 404 });
+    }
+
     const tid =
-        url.searchParams.get('targetId') ?? url.searchParams.get('tid') ?? undefined;
+        url.searchParams.get('targetId') ??
+        url.searchParams.get('tid') ??
+        undefined;
     if (server.upgrade(req, { data: { tid } })) {
         log(
             'debug',
@@ -631,71 +432,7 @@ const handleFetch = async (
         return;
     }
 
-    const path = url.pathname;
-    if (!MESSAGE_PATHS.has(path)) {
-        return relay.json(404, { ok: false, error: 'not_found' });
-    }
-    if (req.method === 'OPTIONS') {
-        return relay.json(204, undefined);
-    }
-    if (req.method !== 'POST') {
-        log('warn', `HTTP方法无效 方法=${req.method} 路径=${path}`);
-        return relay.json(405, { ok: false, error: 'method_not_allowed' });
-    }
-
-    const apiKey = req.headers.get('apikey') ?? req.headers.get('x-apikey');
-    const controllerWs = apiKey ? relay.controllerByApiKey(apiKey) : undefined;
-    if (!controllerWs) {
-        log('warn', `HTTP未鉴权 路径=${path}`);
-        return relay.json(401, { ok: false, error: 'unauthorized' });
-    }
-
-    let body: unknown;
-    try {
-        body = await req.json();
-    } catch {
-        log('warn', `HTTP JSON无效 控制方=${relay.clientIdOf(controllerWs)}`);
-        return relay.json(400, { ok: false, error: 'invalid_json' });
-    }
-    if (!isHttpMessageFrame(body)) {
-        log('warn', `HTTP帧无效 控制方=${relay.clientIdOf(controllerWs)}`);
-        return relay.json(400, { ok: false, error: 'bad_request' });
-    }
-
-    const { clientId, data } = body;
-    if (!isRpcRequest(data)) {
-        log(
-            'warn',
-            `HTTP RPC请求无效 控制方=${relay.clientIdOf(controllerWs)} 被控方=${clientId}`,
-        );
-        return relay.json(400, { ok: false, error: 'bad_request' });
-    }
-    const requestId = data.reqId;
-
-    const clientWs = relay.controlledClient(controllerWs, clientId);
-    if (!clientWs) {
-        log(
-            'warn',
-            `HTTP被控方不存在 控制方=${relay.clientIdOf(controllerWs)} 被控方=${clientId}`,
-        );
-        return relay.json(404, { ok: false, error: 'client_not_found' });
-    }
-
-    if (relay.hasPendingRequest(controllerWs, clientId, requestId)) {
-        log(
-            'warn',
-            `HTTP请求重复 控制方=${relay.clientIdOf(controllerWs)} 被控方=${clientId} 请求=${requestId}`,
-        );
-        return relay.json(409, { ok: false, error: 'duplicate_request' });
-    }
-
-    const response = relay.waitPendingRequest(controllerWs, clientId, requestId);
-    relay.sendFrame(clientWs, { type: 'message', data });
-    log(
-        'info',
-        `HTTP转发等待 控制方=${relay.clientIdOf(controllerWs)} 被控方=${clientId} 请求=${requestId} ${relay.describeData(data)}`,
-    );
-    return response;
+    return new Response('WebSocket upgrade required', { status: 426 });
 };
 
 const relay = new RelayServer();
@@ -703,7 +440,7 @@ const relay = new RelayServer();
 Bun.serve<WSData>({
     hostname: '::',
     port: relay.port,
-    fetch: (req, server) => handleFetch(relay, req, server),
+    fetch: handleFetch,
     websocket: {
         data: {} as WSData,
         open: (ws) => relay.onOpen(ws),
@@ -715,4 +452,4 @@ Bun.serve<WSData>({
 
 relay.startHeartbeat();
 relay.startWsPing();
-log('info', `服务启动 端口=${relay.port}`);
+log('info', `服务启动 端口=${relay.port} 路径=${PREFIX}`);

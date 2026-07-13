@@ -8,7 +8,7 @@ DG-LAB WebSocket Server 是 [DGLAB KIT](https://github.com/dungeonlab-open/dglab
 
 | 服务 | 默认端口 | 说明 |
 | --- | --- | --- |
-| `v4-server.ts` | `9998` | DG-LAB 4 APP Relay 服务，支持 `1 控制方 : N 被控方`，并提供 HTTP 消息接口 |
+| `v4-server.ts` | `9998` | DG-LAB 4 APP WebSocket Relay 服务，支持 `1 控制方 : N 被控方` |
 | `v3-server.ts` | `9999` | 旧版 WebSocket 配对服务，支持 `1 控制方 : 1 被控方` |
 
 ## 快速开始
@@ -31,10 +31,9 @@ ws://127.0.0.1:9998
 import { DglabSocket } from 'dglab-kit';
 
 const socket = new DglabSocket({ url: 'ws://127.0.0.1:9998' });
-const { targetId, secret } = await socket.connect();
+const { targetId } = await socket.connect();
 
 console.log('被控方配对 ID:', targetId);
-console.log('HTTP API 鉴权密钥:', secret);
 ```
 
 被控方可通过携带 `tid` 的 URL 接入指定控制方：
@@ -99,8 +98,7 @@ bun run dev:v3
 | `PORT` | V4: `9998` / V3: `9999` | 服务监听端口 |
 | `HEARTBEAT_INTERVAL` | V4: `30000` / V3: `60000` | 心跳发送间隔，单位 ms |
 | `IDLE_TIMEOUT` | `300000` | V3 未配对连接 / V4 控制方无被控端接入时的空闲断开时间，单位 ms |
-| `HTTP_TIMEOUT` | `30000` | V4 HTTP 请求等待被控端响应的超时时间，单位 ms |
-| `MESSAGE_PATHS` | `/message,/v4/message` | V4 HTTP 消息接口路径，多个路径使用英文逗号分隔 |
+| `PREFIX` | `/` | V4 WebSocket 全局路径前缀，例如 `/v4` 或 `/relay/v4` |
 | `DEFAULT_PUNISHMENT_TIME` | `1` | V3 波形消息每秒发送次数 |
 | `DEFAULT_PUNISHMENT_DURATION` | `5` | V3 波形消息默认持续时间，单位秒 |
 | `LOG_LEVEL` | `info` | 日志等级，支持 `debug`、`info`、`warn`、`error` |
@@ -108,13 +106,10 @@ bun run dev:v3
 
 ## V4 协议
 
-V4 是推荐协议。控制方先连接服务端获取 `clientId` 与 `secret`，被控方再通过 `tid=控制方clientId` 接入。控制方可以通过 WebSocket 或 HTTP API 向指定被控方发送消息。
+V4 是推荐协议。控制方先连接服务端获取 `clientId`，被控方再通过 `tid=控制方clientId` 接入。控制方通过 WebSocket 向指定被控方发送消息。
 
 ```text
 第三方控制端 <-> WebSocket Server <-> N 个 DG-LAB APP 终端
-                 ^
-                 |
-              HTTP API
 ```
 
 ### V4 消息流程
@@ -123,34 +118,25 @@ V4 服务把连接分为控制方和被控方：
 
 ```text
 1. 控制方连接 ws://host:9998
-2. 服务端返回 hello，包含控制方 clientId 与 HTTP secret
+2. 服务端返回 hello，包含控制方 clientId
 3. 被控方通过 ws://host:9998?tid=控制方clientId 接入
 4. 服务端通知控制方 client_attached
-5. 控制方通过 WebSocket 或 HTTP API 向指定被控方发送 message
-6. 被控方处理后，可通过 message 上报数据；如果带 requestId，会唤醒对应 HTTP 请求
+5. 控制方通过 WebSocket 向指定被控方发送 message
+6. 被控方处理后，可通过 message 上报数据
 ```
 
-V4 的 `data` 是业务数据透传层。服务端只关心外层的 `type`、`clientId` 和 `data.requestId`，不会解析 DG-LAB 设备指令。实际设备控制指令建议由 `dglab-kit` 生成。
+V4 的 `data` 是业务数据透传层。服务端只关心外层的 `type`、`clientId` 和 `data`，不会解析 DG-LAB 设备指令。实际设备控制指令建议由 `dglab-kit` 生成。
 
 ### V4 二维码
 
 DG-LAB 4 APP 的 Socket 控制 V4 二维码可以由控制方 `targetId` 拼接生成：
 
 ```ts
-const wsUrl = `wss://your-domain.example/ws?tid=${targetId}`;
+const wsUrl = `wss://your-domain.example/v4?tid=${targetId}`;
 const qrcode = `https://dungeon-lab.cn/s/?v=1&action=socket&url=${encodeURIComponent(wsUrl)}`;
 ```
 
-本地开发可以使用 `ws://127.0.0.1:9998?tid=...` 测试；公网或 HTTPS 页面中通常需要部署为 `wss://`。
-
-### V4 WebSocket 与 HTTP
-
-| 方式 | 适用场景 |
-| --- | --- |
-| WebSocket | 控制端需要持续在线、实时收发消息 |
-| HTTP API | 业务服务只想在需要时下发一次指令，或需要通过 `requestId` 等待被控方响应 |
-
-HTTP API 使用 `hello.secret` 鉴权。这个密钥只绑定当前控制方连接；控制方断开后，对应的 HTTP 鉴权也会失效。
+本地开发可以使用 `ws://127.0.0.1:9998?tid=...` 测试；配置 `PREFIX=/v4` 后应使用 `ws://127.0.0.1:9998/v4?tid=...`。公网或 HTTPS 页面中通常需要部署为 `wss://`。
 
 ### 控制方连接
 
@@ -165,12 +151,11 @@ ws://127.0.0.1:9998
 ```json
 {
   "type": "hello",
-  "clientId": "控制方 clientId",
-  "secret": "HTTP API 鉴权密钥"
+  "clientId": "控制方 clientId"
 }
 ```
 
-其中 `clientId` 用于被控方接入，`secret` 用作 HTTP API 的 `apikey` 或 `x-apikey` 请求头。
+其中 `clientId` 用于被控方接入。
 
 ### 被控方连接
 
@@ -259,127 +244,13 @@ ws://127.0.0.1:9998?tid=控制方clientId
 }
 ```
 
-### HTTP 消息接口
-
-V4 支持通过 HTTP 向被控方发送消息：
-
-```text
-POST /message
-POST /v4/message
-```
-
-请求头使用控制方 `hello.secret` 鉴权：
-
-```text
-apikey: 控制方 secret
-```
-
-或：
-
-```text
-x-apikey: 控制方 secret
-```
-
-请求体：
-
-```json
-{
-  "type": "message",
-  "clientId": "被控方 clientId",
-  "data": {
-    "op": "example",
-    "value": 1
-  }
-}
-```
-
-不携带 `requestId` 时，成功转发后返回：
-
-```json
-{
-  "ok": true
-}
-```
-
-### 等待被控方响应
-
-如果 `data.requestId` 是字符串，HTTP 接口会等待被控方回传相同 `requestId` 的消息，并将回包作为 HTTP 响应返回。
-
-HTTP 请求：
-
-```json
-{
-  "type": "message",
-  "clientId": "被控方 clientId",
-  "data": {
-    "op": "ping",
-    "requestId": "req-001"
-  }
-}
-```
-
-被控方回包：
-
-```json
-{
-  "type": "message",
-  "data": {
-    "op": "pong",
-    "requestId": "req-001"
-  }
-}
-```
-
-HTTP 响应：
-
-```json
-{
-  "type": "message",
-  "clientId": "被控方 clientId",
-  "data": {
-    "op": "pong",
-    "requestId": "req-001"
-  }
-}
-```
-
-等待超时时返回：
-
-```json
-{
-  "ok": false,
-  "error": "request_timeout"
-}
-```
-
-### HTTP 示例
-
-```bash
-curl -X POST http://127.0.0.1:9998/v4/message \
-  -H 'content-type: application/json' \
-  -H 'apikey: 控制方 secret' \
-  -d '{
-    "type": "message",
-    "clientId": "被控方 clientId",
-    "data": {
-      "op": "example"
-    }
-  }'
-```
-
 ### V4 错误码
 
 | 错误 | 说明 |
 | --- | --- |
-| `not_found` | 请求路径不存在 |
-| `method_not_allowed` | HTTP 方法不支持 |
-| `unauthorized` | 缺少或传入了无效的 API Key |
-| `invalid_json` | HTTP 请求体不是合法 JSON |
 | `bad_request` | 消息格式错误 |
 | `client_not_found` | 被控方不存在或不在线 |
 | `controller_not_found` | 被控方指定的控制方不存在 |
-| `duplicate_request` | 相同控制方与被控方之间存在重复 `requestId` 请求 |
-| `request_timeout` | 等待被控方响应超时 |
 
 ### V4 断开码
 
