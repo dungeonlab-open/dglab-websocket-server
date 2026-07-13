@@ -1,15 +1,26 @@
 import type { Server, ServerWebSocket } from 'bun';
 
+// 服务监听端口
 const PORT = numberFromEnv('PORT', 9998);
+// 业务心跳广播间隔
 const HEARTBEAT_MS = numberFromEnv('HEARTBEAT_INTERVAL', 30_000);
+// 原生 WebSocket ping 发送间隔
 const WS_PING_MS = numberFromEnv('WS_PING_INTERVAL', 10_000);
+// 连续未响应 pong 的最大次数
 const MAX_MISSED_WS_PONGS = numberFromEnv('MAX_MISSED_WS_PONGS', 3);
+// 控制方无被控端接入时的最长空闲时间
 const IDLE_TIMEOUT_MS = numberFromEnv('IDLE_TIMEOUT', 5 * 60_000);
+// WebSocket 接入路径
 const PREFIX = prefixFromEnv('PREFIX', '/');
+// 控制方断开时用于关闭被控方的关闭码
 const CLOSE_CONTROLLER_DISCONNECTED = 4000;
+// 找不到目标控制方时使用的关闭码
 const CLOSE_CONTROLLER_NOT_FOUND = 4001;
+// 控制方空闲超时时使用的关闭码
 const CLOSE_IDLE_TIMEOUT = 4002;
+// 当前启用的最低日志等级
 const ACTIVE_LOG_LEVEL = logLevelFromEnv();
+// clientId 使用的随机字节数
 const CLIENT_ID_BYTES = 4;
 
 interface WSData {
@@ -27,6 +38,7 @@ interface MessageFrame {
 
 class RelayServer {
     readonly port: number;
+    // 控制方可管理多个被控方，反向映射用于处理被控方上报和断开
     private sockets = new Set<ServerWebSocket<WSData>>();
     private wsToClientId = new Map<ServerWebSocket<WSData>, string>();
     private controllersById = new Map<string, ServerWebSocket<WSData>>();
@@ -84,6 +96,7 @@ class RelayServer {
     }
 
     private pingConnections(): void {
+        // 使用原生 ping/pong 清理长期无响应的连接
         for (const ws of this.sockets) {
             if (ws.readyState !== WebSocket.OPEN) continue;
 
@@ -110,6 +123,7 @@ class RelayServer {
         this.wsToClientId.set(ws, clientId);
         this.missedWsPongs.set(ws, 0);
 
+        // 携带 tid 的连接是被控方，否则作为新的控制方
         if (ws.data.tid) {
             this.attachClient(ws, clientId, ws.data.tid);
         } else {
@@ -141,6 +155,7 @@ class RelayServer {
         const clientId = this.wsToClientId.get(ws);
         if (!clientId) return;
 
+        // 控制方消息按 clientId 下发给指定被控方
         if (this.controllersById.has(clientId)) {
             if (typeof msg.clientId !== 'string') {
                 log('warn', `WS目标缺失 控制方=${clientId}`);
@@ -171,6 +186,7 @@ class RelayServer {
             return;
         }
 
+        // 被控方消息统一上报给所属控制方
         const controllerWs = this.clientToController.get(ws);
         if (controllerWs?.readyState === WebSocket.OPEN) {
             this.sendFrame(controllerWs, {
@@ -199,6 +215,7 @@ class RelayServer {
 
         if (!clientId) return;
 
+        // 控制方断开时关闭其全部被控方，避免孤立连接
         if (this.controllersById.has(clientId)) {
             this.controllersById.delete(clientId);
             const clients = this.controlledClients.get(ws);
@@ -256,6 +273,7 @@ class RelayServer {
     }
 
     private createClientId(): string {
+        // 生成短 ID，并确保当前进程内不重复
         const bytes = new Uint8Array(CLIENT_ID_BYTES);
         let clientId: string;
         do {
@@ -320,6 +338,7 @@ class RelayServer {
     }
 
     private startIdleTimer(controllerWs: ServerWebSocket<WSData>) {
+        // 没有被控方接入的控制方会在超时后自动关闭
         this.cancelIdleTimer(controllerWs);
         const clientId = this.wsToClientId.get(controllerWs);
         const timer = setTimeout(() => {
@@ -362,6 +381,7 @@ function numberFromEnv(name: string, fallback: number): number {
 }
 
 function prefixFromEnv(name: string, fallback: string): string {
+    // 统一为无尾斜杠的绝对路径，根路径除外
     const value = Bun.env[name]?.trim();
     if (!value) return fallback;
     const prefixed = value.startsWith('/') ? value : `/${value}`;
@@ -384,6 +404,7 @@ function logLevelFromEnv(): LogLevel {
     return 'info';
 }
 
+// 日志等级越高，输出优先级越高
 const LOG_WEIGHT: Record<LogLevel, number> = {
     debug: 10,
     info: 20,
@@ -416,6 +437,7 @@ const handleFetch = (
 ): Response | undefined => {
     const url = new URL(req.url);
 
+    // 只允许在全局前缀上升级 WebSocket
     if (url.pathname !== PREFIX) {
         return new Response('Not Found', { status: 404 });
     }

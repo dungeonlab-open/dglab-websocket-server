@@ -1,14 +1,21 @@
 import type { Server, ServerWebSocket } from 'bun';
 
+// 服务监听端口
 const PORT = numberFromEnv('PORT', 9999);
+// 服务端心跳发送间隔
 const HEARTBEAT_MS = numberFromEnv('HEARTBEAT_INTERVAL', 60_000);
+// 未配对连接的最长空闲时间
 const IDLE_TIMEOUT_MS = numberFromEnv('IDLE_TIMEOUT', 5 * 60_000);
+// 每秒发送的波形数据包数量
 const DEFAULT_PUNISHMENT_TIME = numberFromEnv('DEFAULT_PUNISHMENT_TIME', 1);
+// 波形默认持续时间，单位为秒
 const DEFAULT_PUNISHMENT_DURATION = numberFromEnv(
     'DEFAULT_PUNISHMENT_DURATION',
     5,
 );
+// 替换旧波形前的短暂等待时间
 const PULSE_REPLACE_DELAY_MS = 150;
+// targetId 无效时使用的 WebSocket 关闭码
 const CLOSE_INVALID_TARGET_ID = 4001;
 
 type ClientId = string;
@@ -17,9 +24,11 @@ type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 type ChannelLetter = 'A' | 'B';
 type ChannelNumber = 1 | 2;
 
+// 当前启用的最低日志等级
 const ACTIVE_LOG_LEVEL = logLevelFromEnv();
 
 interface WSData {
+    // WebSocket 升级时解析出的连接信息
     clientId?: ClientId;
     targetId?: ClientId;
     hasTargetId?: boolean;
@@ -74,6 +83,7 @@ interface ParsedPulseMessage {
 class V3SocketServer {
     readonly port: number;
 
+    // 双向映射用于快速查找配对端，web 代表控制端，app 代表被控端
     private connections = new Map<ClientId, ClientEntry>();
     private wsToClientId = new Map<ServerWebSocket<WSData>, ClientId>();
     private webToApp = new Map<ClientId, ClientId>();
@@ -114,6 +124,7 @@ class V3SocketServer {
             message: 'targetId',
         });
 
+        // 携带 targetId 的连接作为 APP 端直接加入指定控制端
         if (ws.data.hasTargetId) {
             const result = this.pair(targetId, clientId);
             if (!result.ok) {
@@ -171,6 +182,7 @@ class V3SocketServer {
             return;
         }
 
+        // 按 V3 消息类型分流，未特殊处理的消息直接转发给配对端
         const routeType = numericType(data.type);
         if (data.type === 'bind') {
             this.handleBind(ws, data);
@@ -216,6 +228,7 @@ class V3SocketServer {
         if (webId) this.clearClientTimers(webId);
         this.unpair(clientId);
 
+        // 任一端断开时通知并关闭另一端，避免保留失效配对
         if (pairedId) {
             log('info', `[${clientId}] 断开，关联配对：${pairedId}`);
             const pairedClient = this.connections.get(pairedId);
@@ -259,6 +272,7 @@ class V3SocketServer {
     }
 
     private startIdleTimer(clientId: ClientId): void {
+        // 只限制未配对连接，配对成功后会取消计时
         this.cancelIdleTimer(clientId);
         const client = this.connections.get(clientId);
         if (!client) return;
@@ -307,6 +321,7 @@ class V3SocketServer {
     ):
         | { ok: true; data: ProtocolMessage }
         | { ok: false; code: string } {
+        // 先校验公共字段，具体业务字段由各处理器继续校验
         let parsed: unknown;
         try {
             parsed = JSON.parse(rawMessage.toString());
@@ -405,6 +420,7 @@ class V3SocketServer {
             return;
         }
 
+        // V3 APP 使用 0/1/2 表示减小、增大和指定强度
         const sendType = routeType - 1;
         const strength =
             routeType === 3 ? normalizeNumber(data.strength, 0) : 1;
@@ -530,6 +546,7 @@ class V3SocketServer {
             return;
         }
 
+        // 将完整波形拆成固定频率的数据包后交给定时队列发送
         const time = normalizePositiveInteger(
             data.time,
             DEFAULT_PUNISHMENT_DURATION,
@@ -786,6 +803,7 @@ class V3SocketServer {
             return { ok: false, code: '400' };
         }
 
+        // 同时保存正向和反向关系，保证两端都能常数时间查询
         this.webToApp.set(webId, appId);
         this.appToWeb.set(appId, webId);
         this.cancelIdleTimer(webId);
@@ -909,6 +927,7 @@ const normalizeChannel = (
     value: unknown,
     fallback?: ChannelNumber,
 ): { letter: ChannelLetter; number: ChannelNumber } | undefined => {
+    // 兼容协议中的数字通道和字母通道
     const normalized = value ?? fallback;
     if (normalized === 1 || normalized === '1' || normalized === 'A') {
         return { letter: 'A', number: 1 };
@@ -1064,6 +1083,7 @@ function logLevelFromEnv(): LogLevel {
     return 'info';
 }
 
+// 日志等级越高，输出优先级越高
 const LOG_WEIGHT: Record<LogLevel, number> = {
     debug: 10,
     info: 20,
@@ -1096,6 +1116,7 @@ const handleFetch = (
     req: Request,
     server: Server<WSData>,
 ): Response | undefined => {
+    // V3 通过路径末段传递目标 ID，其余 HTTP 请求仅返回升级提示
     const url = new URL(req.url);
     const rawTargetId =
         url.searchParams.get('targetId') || url.searchParams.get('tid') || url.pathname.slice(1).trim() || null;
