@@ -597,10 +597,14 @@ class V3SocketServer {
         const senderId = this.wsToClientId.get(ws);
         const recipientId =
             senderId === data.clientId ? data.targetId : data.clientId;
+        const shouldSwapIds =
+            data.type === 'msg' &&
+            senderId !== undefined &&
+            this.appToWeb.has(senderId);
         const sent = this.sendToClient(recipientId, {
             type: data.type,
-            clientId: data.clientId,
-            targetId: data.targetId,
+            clientId: shouldSwapIds ? senderId : data.clientId,
+            targetId: shouldSwapIds ? recipientId : data.targetId,
             message: data.message,
         });
 
@@ -913,18 +917,7 @@ class V3SocketServer {
     ): boolean {
         if (ws.readyState !== WebSocket.OPEN) return false;
         try {
-            // V3 下行 msg 以接收方作为 clientId，发送方作为 targetId
-            const outboundPayload =
-                payload.type === 'msg' &&
-                payload.clientId !== undefined &&
-                payload.targetId !== undefined
-                    ? {
-                          ...payload,
-                          clientId: payload.targetId,
-                          targetId: payload.clientId,
-                      }
-                    : payload;
-            ws.send(JSON.stringify(outboundPayload));
+            ws.send(JSON.stringify(payload));
             return true;
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
