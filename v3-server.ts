@@ -913,7 +913,18 @@ class V3SocketServer {
     ): boolean {
         if (ws.readyState !== WebSocket.OPEN) return false;
         try {
-            ws.send(JSON.stringify(payload));
+            // V3 下行 msg 以接收方作为 clientId，发送方作为 targetId
+            const outboundPayload =
+                payload.type === 'msg' &&
+                payload.clientId !== undefined &&
+                payload.targetId !== undefined
+                    ? {
+                          ...payload,
+                          clientId: payload.targetId,
+                          targetId: payload.clientId,
+                      }
+                    : payload;
+            ws.send(JSON.stringify(outboundPayload));
             return true;
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
