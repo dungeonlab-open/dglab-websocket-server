@@ -1,31 +1,39 @@
+<div align="center">
+
+<img src="dglab.webp" alt="DG-LAB Logo" width="128" />
+
 # DG-LAB WebSocket Server
 
-DG-LAB WebSocket Server 是 [DGLAB KIT](https://github.com/dungeonlab-open/dglab-kit/) 的服务端实现，基于 Bun 提供 DG-LAB APP 与控制端之间的 WebSocket Relay 服务。
+English | [简体中文](README_CN.md)
 
-它可以作为本地开发服务，也可以作为第三方业务服务与 DG-LAB APP 通信时的中转层。
+</div>
 
-当前包含两套协议服务：
+DG-LAB WebSocket Server is the server implementation for [DGLAB KIT](https://github.com/dungeonlab-open/dglab-kit/). Built with Bun, it provides a WebSocket relay between the DG-LAB app and third-party controllers.
 
-| 服务 | 默认端口 | 说明 |
+Use it for local development or as a relay between your service and the DG-LAB app.
+
+The project includes two protocol servers:
+
+| Server | Default port | Description |
 | --- | --- | --- |
-| `v4-server.ts` | `9998` | DG-LAB 4 APP WebSocket Relay 服务，支持 `1 控制方 : N 被控方` |
-| `v3-server.ts` | `9999` | 旧版 WebSocket 配对服务，支持 `1 控制方 : 1 被控方` |
+| `v4-server.ts` | `9998` | WebSocket relay for the DG-LAB 4 app; supports one controller and multiple app clients |
+| `v3-server.ts` | `9999` | Legacy WebSocket pairing server; supports one controller and one app client |
 
-## 快速开始
+## Quick start
 
-### 启动 V4 服务
+### Start the V4 server
 
 ```bash
 bun run v4
 ```
 
-默认监听：
+The server listens on the following address by default:
 
 ```text
 ws://127.0.0.1:9998
 ```
 
-配合 `dglab-kit` 连接：
+Connect with `dglab-kit`:
 
 ```ts
 import { DglabSocket } from 'dglab-kit';
@@ -33,34 +41,34 @@ import { DglabSocket } from 'dglab-kit';
 const socket = new DglabSocket({ url: 'ws://127.0.0.1:9998' });
 const { targetId } = await socket.connect();
 
-console.log('被控方配对 ID:', targetId);
+console.log('Pairing ID for app clients:', targetId);
 ```
 
-被控方可通过携带 `tid` 的 URL 接入指定控制方：
+An app client can connect to a specific controller by including its ID in the `tid` query parameter:
 
 ```text
-ws://127.0.0.1:9998?tid=控制方clientId
+ws://127.0.0.1:9998?tid=<controller-client-id>
 ```
 
-也可以拼接 DG-LAB 4 APP 控制二维码：
+You can also generate a Socket Control QR code for the DG-LAB 4 app:
 
 ```ts
 const qrcode = `https://dungeon-lab.cn/s/?v=1&action=socket&url=${encodeURIComponent('ws://127.0.0.1:9998?tid=' + targetId)}`;
 ```
 
-### 启动 V3 服务
+### Start the V3 server
 
 ```bash
 bun run v3
 ```
 
-默认监听：
+The server listens on the following address by default:
 
 ```text
 ws://127.0.0.1:9999
 ```
 
-配合 `dglab-kit` 连接：
+Connect with `dglab-kit`:
 
 ```ts
 import {
@@ -75,131 +83,131 @@ const socket = new DglabSocket({
 });
 
 const { targetId } = await socket.connect();
-console.log('将控制方 ID 交给被控端:', targetId);
+console.log('Share this controller ID with the app client:', targetId);
 
 socket.on('client-attached', () => {
   socket.setStrength(V3Channel.A, 20);
 });
 ```
 
-### 开发模式
+### Development mode
 
 ```bash
 bun run dev:v4
 bun run dev:v3
 ```
 
-## 环境变量
+## Environment variables
 
-可以复制 `.env.example` 为 `.env` 后按需修改。
+Copy `.env.example` to `.env` and adjust the values as needed.
 
-| 变量 | 默认值 | 说明 |
+| Variable | Default | Description |
 | --- | --- | --- |
-| `PORT` | V4: `9998` / V3: `9999` | 服务监听端口 |
-| `HEARTBEAT_INTERVAL` | V4: `30000` / V3: `60000` | 心跳发送间隔，单位 ms |
-| `IDLE_TIMEOUT` | `300000` | V3 未配对连接 / V4 控制方无被控端接入时的空闲断开时间，单位 ms |
-| `PREFIX` | `/` | V4 WebSocket 全局路径前缀，例如 `/v4` 或 `/relay/v4` |
-| `DEFAULT_PUNISHMENT_TIME` | `1` | V3 波形消息每秒发送次数 |
-| `DEFAULT_PUNISHMENT_DURATION` | `5` | V3 波形消息默认持续时间，单位秒 |
-| `LOG_LEVEL` | `info` | 日志等级，支持 `debug`、`info`、`warn`、`error` |
-| `VERBOSE` | `false` | 设置为 `true` 时强制开启 debug 日志 |
+| `PORT` | V4: `9998` / V3: `9999` | Port the server listens on |
+| `HEARTBEAT_INTERVAL` | V4: `30000` / V3: `60000` | Interval between heartbeats, in milliseconds |
+| `IDLE_TIMEOUT` | `300000` | Idle timeout, in milliseconds, for unpaired V3 connections or V4 controllers with no connected app clients |
+| `PREFIX` | `/` | Global V4 WebSocket path prefix, such as `/v4` or `/relay/v4` |
+| `DEFAULT_PUNISHMENT_TIME` | `1` | Number of V3 Pulse messages sent per second |
+| `DEFAULT_PUNISHMENT_DURATION` | `5` | Default duration of V3 Pulse messages, in seconds |
+| `LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, or `error` |
+| `VERBOSE` | `false` | Set to `true` to force debug logging |
 
-## V4 协议
+## V4 protocol
 
-V4 是推荐协议。控制方先连接服务端获取 `clientId`，被控方再通过 `tid=控制方clientId` 接入。控制方通过 WebSocket 向指定被控方发送消息。
-
-```text
-第三方控制端 <-> WebSocket Server <-> N 个 DG-LAB APP 终端
-```
-
-### V4 消息流程
-
-V4 服务把连接分为控制方和被控方：
+V4 is the recommended protocol. A controller connects to the server first and receives a `clientId`. App clients then connect using `tid=<controller-client-id>`. The controller sends WebSocket messages to individual app clients.
 
 ```text
-1. 控制方连接 ws://host:9998
-2. 服务端返回 hello，包含控制方 clientId
-3. 被控方通过 ws://host:9998?tid=控制方clientId 接入
-4. 服务端通知控制方 client_attached
-5. 控制方通过 WebSocket 向指定被控方发送 message
-6. 被控方处理后，可通过 message 上报数据
+Third-party controller <-> WebSocket Server <-> Multiple DG-LAB app clients
 ```
 
-V4 的 `data` 是业务数据透传层。服务端只关心外层的 `type`、`clientId` 和 `data`，不会解析 DG-LAB 设备指令。实际设备控制指令建议由 `dglab-kit` 生成。
+### V4 message flow
 
-### V4 二维码
+The V4 server distinguishes between controllers and app clients:
 
-DG-LAB 4 APP 的 Socket 控制 V4 二维码可以由控制方 `targetId` 拼接生成：
+```text
+1. The controller connects to ws://host:9998.
+2. The server returns a hello frame containing the controller's clientId.
+3. An app client connects to ws://host:9998?tid=<controller-client-id>.
+4. The server sends client_attached to the controller.
+5. The controller sends a message to a specific app client over WebSocket.
+6. The app client processes the message and can send data back using message.
+```
+
+The V4 `data` field carries application payloads without modification. The server handles only the outer `type`, `clientId`, and `data` fields; it does not parse DG-LAB device commands. Use `dglab-kit` to generate device control commands.
+
+### V4 QR codes
+
+Generate a V4 Socket Control QR code for the DG-LAB 4 app using the controller's `targetId`:
 
 ```ts
 const wsUrl = `wss://your-domain.example/v4?tid=${targetId}`;
 const qrcode = `https://dungeon-lab.cn/s/?v=1&action=socket&url=${encodeURIComponent(wsUrl)}`;
 ```
 
-本地开发可以使用 `ws://127.0.0.1:9998?tid=...` 测试；配置 `PREFIX=/v4` 后应使用 `ws://127.0.0.1:9998/v4?tid=...`。公网或 HTTPS 页面中通常需要部署为 `wss://`。
+For local development, use `ws://127.0.0.1:9998?tid=...`. If you set `PREFIX=/v4`, use `ws://127.0.0.1:9998/v4?tid=...`. Public deployments and connections from HTTPS pages generally require `wss://`.
 
-### 控制方连接
+### Controller connections
 
-不携带 `tid` 参数连接 V4 服务时，该连接会被视为控制方：
+A connection to the V4 server without a `tid` parameter is treated as a controller:
 
 ```text
 ws://127.0.0.1:9998
 ```
 
-连接成功后，服务端返回：
+Once connected, the controller receives:
 
 ```json
 {
   "type": "hello",
-  "clientId": "控制方 clientId"
+  "clientId": "<controller-client-id>"
 }
 ```
 
-其中 `clientId` 用于被控方接入。
+App clients use this `clientId` to connect to the controller.
 
-### 被控方连接
+### App client connections
 
-被控方通过 `tid` 指定控制方：
+App clients specify the controller using `tid`:
 
 ```text
-ws://127.0.0.1:9998?tid=控制方clientId
+ws://127.0.0.1:9998?tid=<controller-client-id>
 ```
 
-连接建立后，被控方同样会先收到 `hello` 帧。接入成功后，被控方会收到：
+An app client also receives a `hello` frame when its connection is established. Once attached to the controller, it receives:
 
 ```json
 {
   "type": "controller_attached",
-  "clientId": "控制方 clientId"
+  "clientId": "<controller-client-id>"
 }
 ```
 
-控制方会收到：
+The controller receives:
 
 ```json
 {
   "type": "client_attached",
-  "clientId": "被控方 clientId"
+  "clientId": "<app-client-id>"
 }
 ```
 
-控制方断开时，被控方会收到 `controller_disconnected` 并被关闭；被控方断开时，控制方会收到：
+If the controller disconnects, the app client receives `controller_disconnected` and its connection is closed. If an app client disconnects, the controller receives:
 
 ```json
 {
   "type": "client_disconnected",
-  "clientId": "被控方 clientId"
+  "clientId": "<app-client-id>"
 }
 ```
 
-### WebSocket 消息
+### WebSocket messages
 
-控制方向指定被控方发送消息：
+To send a message from a controller to a specific app client:
 
 ```json
 {
   "type": "message",
-  "clientId": "被控方 clientId",
+  "clientId": "<app-client-id>",
   "data": {
     "op": "example",
     "value": 1
@@ -207,7 +215,7 @@ ws://127.0.0.1:9998?tid=控制方clientId
 }
 ```
 
-被控方会收到：
+The app client receives:
 
 ```json
 {
@@ -219,7 +227,7 @@ ws://127.0.0.1:9998?tid=控制方clientId
 }
 ```
 
-被控方向控制方上报消息：
+To send data from an app client to its controller:
 
 ```json
 {
@@ -231,12 +239,12 @@ ws://127.0.0.1:9998?tid=控制方clientId
 }
 ```
 
-控制方会收到：
+The controller receives:
 
 ```json
 {
   "type": "message",
-  "clientId": "被控方 clientId",
+  "clientId": "<app-client-id>",
   "data": {
     "op": "report",
     "value": 1
@@ -244,213 +252,215 @@ ws://127.0.0.1:9998?tid=控制方clientId
 }
 ```
 
-### V4 错误码
+### V4 error codes
 
-| 错误 | 说明 |
+| Error | Description |
 | --- | --- |
-| `bad_request` | 消息格式错误 |
-| `client_not_found` | 被控方不存在或不在线 |
-| `controller_not_found` | 被控方指定的控制方不存在 |
+| `bad_request` | Invalid message format |
+| `client_not_found` | The app client does not exist or is offline |
+| `controller_not_found` | The controller specified by the app client does not exist |
 
-### V4 断开码
+### V4 close codes
 
-| 断开码 | 说明 |
+| Close code | Description |
 | --- | --- |
-| `4000` | 控制方断开，被控方被关闭 |
-| `4001` | 被控方指定的控制方不存在 |
-| `4002` | 控制方长时间没有被控方接入，空闲超时 |
+| `4000` | The controller disconnected, so the app client's connection was closed |
+| `4001` | The controller specified by the app client does not exist |
+| `4002` | The controller reached the idle timeout with no connected app clients |
 
-## V3 协议
+## V3 protocol
 
-V3 为旧协议，采用两个 WebSocket 连接配对的模式：
+V3 is the legacy protocol. It pairs two WebSocket connections:
 
 ```text
-第三方控制端 <-> WebSocket Server <-> DG-LAB APP 终端
+Third-party controller <-> WebSocket Server <-> DG-LAB app client
 ```
 
-### V3 消息流程
+### V3 message flow
 
-V3 服务维护一组控制方与 APP 端的配对关系：
+The V3 server maintains a pairing between a controller and an app client:
 
 ```text
-1. 控制端与 APP 端分别连接 ws://host:9999
-2. 服务端分别返回 bind 帧，告知各自 clientId
-3. 控制端发送 bind，将自己的 clientId 与 APP 端 clientId 绑定
-4. 绑定成功后，控制端下发强度、清除、波形或自定义消息
-5. APP 端上报 feedback-* 或 strength-* 时，服务端转发给控制端
-6. 任意一端断开时，服务端通知另一端 break 并关闭配对连接
+1. The controller and app client each connect to ws://host:9999.
+2. The server sends each connection a bind frame containing its own clientId.
+3. The controller sends bind to pair its clientId with the app client's clientId.
+4. Once paired, the controller sends intensity commands, clear commands, Pulses, or custom messages.
+5. The server forwards feedback-* and strength-* reports from the app client to the controller.
+6. If either side disconnects, the server sends break to the other side and closes its connection.
 ```
 
-V3 的所有业务消息都围绕这四个字段：
+All V3 application messages use these four fields:
 
-| 字段 | 说明 |
+| Field | Description |
 | --- | --- |
-| `type` | 消息类型，决定服务端如何处理 |
-| `clientId` | 控制端 ID |
-| `targetId` | APP 端 ID |
-| `message` | 消息内容，可能是业务指令、波形数据或 APP 回传 |
+| `type` | Message type; determines how the server handles the message |
+| `clientId` | Controller ID |
+| `targetId` | App client ID |
+| `message` | Message content: a command, Pulse data, or a report from the app |
 
-### 连接
+### Connecting
 
-客户端连接到 V3 服务后，服务端会立即返回当前连接的 `clientId`：
+When a client connects to the V3 server, the server immediately returns the connection's `clientId`:
 
 ```json
 {
   "type": "bind",
-  "clientId": "当前连接 ID",
+  "clientId": "<connection-id>",
   "targetId": "",
   "message": "targetId"
 }
 ```
 
-后续消息都需要携带：
+Subsequent messages must include:
 
-| 字段 | 说明 |
+| Field | Description |
 | --- | --- |
-| `clientId` | 发送方 ID |
-| `targetId` | 目标 ID |
-| `type` | 消息类型 |
-| `message` | 消息内容 |
+| `clientId` | Sender ID |
+| `targetId` | Target ID |
+| `type` | Message type |
+| `message` | Message content |
 
-### 绑定
+### Pairing
 
-控制端拿到 APP 端 `clientId` 后，发送绑定消息：
+Once the controller has the app client's `clientId`, it sends a pairing message:
 
 ```json
 {
   "type": "bind",
-  "clientId": "控制端 clientId",
-  "targetId": "APP 端 clientId",
+  "clientId": "<controller-client-id>",
+  "targetId": "<app-client-id>",
   "message": "targetId"
 }
 ```
 
-绑定成功时，双方会收到：
+On success, both sides receive:
 
 ```json
 {
   "type": "bind",
-  "clientId": "控制端 clientId",
-  "targetId": "APP 端 clientId",
+  "clientId": "<controller-client-id>",
+  "targetId": "<app-client-id>",
   "message": "200"
 }
 ```
 
-### 强度控制
+### Channel Intensity control
 
-`type` 为 `1`、`2`、`3` 时，服务端会转换为 DG-LAB APP 可识别的强度消息：
+For `type` values `1`, `2`, and `3`, the server converts the request into an intensity message understood by the DG-LAB app:
 
-| `type` | 说明 |
+| `type` | Description |
 | --- | --- |
-| `1` | 减少强度 |
-| `2` | 增加强度 |
-| `3` | 按 `strength` 调整强度 |
+| `1` | Decrease Channel Intensity |
+| `2` | Increase Channel Intensity |
+| `3` | Set Channel Intensity to `strength` |
 
 ```json
 {
   "type": 3,
-  "clientId": "控制端 clientId",
-  "targetId": "APP 端 clientId",
+  "clientId": "<controller-client-id>",
+  "targetId": "<app-client-id>",
   "channel": "A",
   "strength": 20,
   "message": "strength"
 }
 ```
 
-通道支持 `1` / `A` / `a` 与 `2` / `B` / `b`。
+Accepted channel values are `1` / `A` / `a` and `2` / `B` / `b`.
 
-服务端实际转发给 APP 的消息如下：
+The server forwards the following messages to the app:
 
-| 控制端消息 | 服务端转发给 APP | 说明 |
+| Controller request | Message forwarded to the app | Description |
 | --- | --- | --- |
-| `type: 1` | `strength-通道+0+1` | 减少指定通道强度 |
-| `type: 2` | `strength-通道+1+1` | 增加指定通道强度 |
-| `type: 3` | `strength-通道+2+strength` | 设置指定通道强度 |
+| `type: 1` | `strength-<channel>+0+1` | Decrease Channel Intensity for the specified channel |
+| `type: 2` | `strength-<channel>+1+1` | Increase Channel Intensity for the specified channel |
+| `type: 3` | `strength-<channel>+2+<strength>` | Set Channel Intensity for the specified channel |
 
-### 指定强度与清除
+### Setting intensity and clearing Pulses
 
-`type` 为 `4` 时，可设置指定通道强度：
+Use `type: 4` to set Channel Intensity for a specific channel:
 
 ```json
 {
   "type": 4,
-  "clientId": "控制端 clientId",
-  "targetId": "APP 端 clientId",
+  "clientId": "<controller-client-id>",
+  "targetId": "<app-client-id>",
   "channel": "A",
   "strength": 30,
   "message": "strength"
 }
 ```
 
-清除通道：
+To clear Pulses on a channel:
 
 ```json
 {
   "type": 4,
-  "clientId": "控制端 clientId",
-  "targetId": "APP 端 clientId",
+  "clientId": "<controller-client-id>",
+  "targetId": "<app-client-id>",
   "channel": "A",
   "message": "clear"
 }
 ```
 
-`type: 4` 会根据 `message` 内容转换：
+The server converts `type: 4` requests based on the contents of `message`:
 
-| 控制端消息 | 服务端转发给 APP | 说明 |
+| Controller request | Message forwarded to the app | Description |
 | --- | --- | --- |
-| `message` 包含 `clear` | `clear-通道` | 清除指定通道波形 |
-| `message` 不包含 `clear` | `strength-通道+2+strength` | 设置指定通道强度 |
+| `message` contains `clear` | `clear-<channel>` | Clear Pulses on the specified channel |
+| `message` does not contain `clear` | `strength-<channel>+2+<strength>` | Set Channel Intensity for the specified channel |
 
-### 波形消息
+### Pulse messages
 
-`type` 为 `clientMsg` 时，服务端会按配置把波形帧拆成多个 `pulse-` 包，定时向 APP 端发送。
+For `type: "clientMsg"`, the server splits Pulse frames into multiple `pulse-` packets according to the configuration and sends them to the app at regular intervals.
 
 ```json
 {
   "type": "clientMsg",
-  "clientId": "控制端 clientId",
-  "targetId": "APP 端 clientId",
+  "clientId": "<controller-client-id>",
+  "targetId": "<app-client-id>",
   "channel": "A",
   "time": 5,
-  "message": "波形数据"
+  "message": "<pulse-data>"
 }
 ```
 
-发送完成后，控制端会收到：
+When transmission is complete, the controller receives:
 
 ```json
 {
   "type": "notify",
-  "clientId": "控制端 clientId",
-  "targetId": "APP 端 clientId",
+  "clientId": "<controller-client-id>",
+  "targetId": "<app-client-id>",
   "message": "发送完毕"
 }
 ```
 
-同一控制端、同一通道有正在发送的波形时，新波形会覆盖旧波形，并先向 APP 端发送清除指令。
+The server returns the literal string `发送完毕` ("Transmission complete") in this notification.
 
-标准波形格式为 `A:[...]` 或 `B:[...]`，数组中的每个 16 位十六进制帧按 `100ms` 计算。服务端会把输入帧循环补齐或截断到 `time` 指定的总时长，然后按环境变量拆包发送：
+If a Pulse is already being sent on the same channel for the same controller, a new Pulse replaces it. The server sends a clear command to the app before starting the new Pulse.
+
+The standard Pulse format is `A:[...]` or `B:[...]`. Each 16-character hexadecimal frame in the array represents `100 ms`. The server repeats or truncates the input frames to match the total duration specified by `time`, then splits them into packets according to the environment variables:
 
 ```text
-总帧数 = time * 10
-发送包数 = DEFAULT_PUNISHMENT_TIME * time
-发送间隔 = 1000 / DEFAULT_PUNISHMENT_TIME ms
-每包帧数 ≈ 10 / DEFAULT_PUNISHMENT_TIME
+Total frames = time * 10
+Packets sent = DEFAULT_PUNISHMENT_TIME * time
+Send interval = 1000 / DEFAULT_PUNISHMENT_TIME ms
+Frames per packet ≈ 10 / DEFAULT_PUNISHMENT_TIME
 ```
 
-如果 `DEFAULT_PUNISHMENT_TIME` 大于 `10`，服务端会按每帧最小 `100ms` 将有效发送频率限制为 `10` 次/秒。无法解析为标准波形数组的历史自定义字符串仍会按原始内容透传重复发送。
+If `DEFAULT_PUNISHMENT_TIME` exceeds `10`, the server caps the effective send rate at 10 packets per second to maintain a minimum of `100 ms` per frame. Legacy custom strings that cannot be parsed as standard Pulse arrays are still forwarded unchanged and sent repeatedly.
 
-应用层建议通过 `dglab-kit` 的 `sendPulse` 使用内置波形数据，由 SDK 负责序列化，避免手写十六进制帧导致 APP 无法解析。
+In application code, use `dglab-kit`'s `sendPulse` with built-in Pulse data and let the SDK handle serialization. This avoids manually encoding hexadecimal frames that the app may be unable to parse.
 
-### V3 APP 回传
+### V3 app reports
 
-APP 端回传的 `message` 以 `feedback` 或 `strength` 开头时，服务端会直接转发给控制端：
+When an app client's `message` starts with `feedback` or `strength`, the server forwards it directly to the controller:
 
 ```json
 {
   "type": "msg",
-  "clientId": "控制端 clientId",
-  "targetId": "APP 端 clientId",
+  "clientId": "<controller-client-id>",
+  "targetId": "<app-client-id>",
   "message": "feedback-1"
 }
 ```
@@ -458,67 +468,68 @@ APP 端回传的 `message` 以 `feedback` 或 `strength` 开头时，服务端�
 ```json
 {
   "type": "msg",
-  "clientId": "控制端 clientId",
-  "targetId": "APP 端 clientId",
+  "clientId": "<controller-client-id>",
+  "targetId": "<app-client-id>",
   "message": "strength-1+2+20"
 }
 ```
 
-控制端可以用这些回传更新 UI，例如按钮反馈、强度同步或状态提示。
+Controllers can use these reports to update the UI, including button feedback, Channel Intensity, and status indicators.
 
-### V3 二维码
+### V3 QR codes
 
-DG-LAB 4 APP 的 Socket 控制 V3 二维码可以由控制方 `targetId` 拼接生成：
+Generate a V3 Socket Control QR code for the DG-LAB 4 app using the controller's `targetId`:
 
 ```ts
 const wsUrl = `wss://your-domain.example/${targetId}`;
 const qrcode = `https://www.dungeon-lab.com/app-download.php#DGLAB-SOCKET#${encodeURIComponent(wsUrl)}`;
 ```
 
-本地开发可以使用 `ws://127.0.0.1:9999/...` 测试；公网或 HTTPS 页面中通常需要部署为 `wss://`。
+For local development, use `ws://127.0.0.1:9999/...`. Public deployments and connections from HTTPS pages generally require `wss://`.
 
-### 心跳
+### Heartbeats
 
-服务端会定时向所有在线连接发送：
+The server periodically sends the following message to all connected clients:
 
 ```json
 {
   "type": "heartbeat",
-  "clientId": "当前连接 ID",
-  "targetId": "已配对目标 ID",
+  "clientId": "<connection-id>",
+  "targetId": "<paired-target-id>",
   "message": "200"
 }
 ```
 
-客户端发送 `type=heartbeat` 的消息时，服务端会忽略该消息，不再额外转发。
+The server ignores incoming messages with `type: "heartbeat"` and does not forward them.
 
-### V3 错误码
+### V3 error codes
 
-| 错误码 | 说明 |
+| Error code | Description |
 | --- | --- |
-| `400` | 连接已被绑定 |
-| `401` | 绑定目标无效，或不能绑定自己 |
-| `402` | 双方未建立配对关系 |
-| `403` | 消息格式错误 |
-| `404` | 目标不存在，或消息来源非法 |
-| `406` | 通道参数错误 |
+| `400` | The connection is already paired |
+| `401` | Invalid pairing target, or an attempt to pair a connection with itself |
+| `402` | The two connections are not paired |
+| `403` | Invalid message format |
+| `404` | The target does not exist, or the message source is invalid |
+| `406` | Invalid channel parameter |
 
-断开连接时，服务端会通知配对方：
+When a connection closes, the server notifies its paired peer:
 
 ```json
 {
   "type": "break",
-  "clientId": "配对方 clientId",
-  "targetId": "断开方 clientId",
+  "clientId": "<paired-peer-client-id>",
+  "targetId": "<disconnected-client-id>",
   "message": "209"
 }
 ```
 
-## 项目结构
+## Project structure
 
 ```text
 dglab-websocket-server/
 ├── README.md
+├── README_CN.md
 ├── .env.example
 ├── package.json
 ├── tsconfig.json
