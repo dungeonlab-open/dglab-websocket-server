@@ -23,13 +23,20 @@ const ACTIVE_LOG_LEVEL = logLevelFromEnv();
 // clientId 使用的随机字节数
 const CLIENT_ID_BYTES = 4;
 // Bound untrusted frames before JSON.parse to prevent stack exhaustion.
-const MAX_MESSAGE_BYTES = numberFromEnv('MAX_MESSAGE_BYTES', 256 * 1024);
+const maxMessageBytes = Number(Bun.env.MAX_MESSAGE_BYTES);
+const MAX_MESSAGE_BYTES = Number.isSafeInteger(maxMessageBytes) &&
+    maxMessageBytes > 0 && maxMessageBytes <= 1024 * 1024
+    ? maxMessageBytes : 256 * 1024;
+const INPUT_WINDOW_MS = 1000;
+const MAX_MESSAGES_PER_WINDOW = 120;
+const MAX_BYTES_PER_WINDOW = MAX_MESSAGE_BYTES * 8;
+const OUTBOUND_BUFFER_BYTES = MAX_MESSAGE_BYTES * 8;
 const MAX_JSON_DEPTH = 64;
-const CLOSE_MESSAGE_TOO_LARGE = 1009;
-const CLOSE_INVALID_JSON = 1007;
 
 interface WSData {
     tid?: string;
+    inputBudget?: { start: number; messages: number; bytes: number };
+    rejected?: boolean;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -140,15 +147,31 @@ class RelayServer {
         ws: ServerWebSocket<WSData>,
         message: string | Buffer<ArrayBuffer>,
     ) {
+        if (ws.data.rejected) return;
+        const bytes = typeof message === 'string'
+            ? Buffer.byteLength(message, 'utf8') : message.byteLength;
+        if (bytes > MAX_MESSAGE_BYTES) {
+            this.rejectInput(ws, 1009, 'payload_too_large');
+            return;
+        }
+
+        // Charge every incoming message before parsing, regardless of role or type.
+        const now = performance.now();
+        let budget = ws.data.inputBudget;
+        if (!budget || now - budget.start >= INPUT_WINDOW_MS) {
+            budget = ws.data.inputBudget = { start: now, messages: 0, bytes: 0 };
+        }
+        if (++budget.messages > MAX_MESSAGES_PER_WINDOW ||
+            (budget.bytes += bytes) > MAX_BYTES_PER_WINDOW) {
+            this.rejectInput(ws, 1008, 'rate_limited');
+            return;
+        }
+
         const raw = message.toString();
-        const scan = scanJsonEnvelope(raw, MAX_MESSAGE_BYTES, MAX_JSON_DEPTH);
+        const scan = scanJsonEnvelope(raw, MAX_JSON_DEPTH);
         if (scan !== 'ok') {
-            const tooLarge = scan === 'too_large' || scan === 'too_deep';
-            log('warn', 'WS拒绝帧 连接=' + this.clientIdOf(ws) + ' 原因=' + scan);
-            try {
-                this.sendFrame(ws, { type: 'error', code: tooLarge ? 'payload_too_large' : 'bad_request', message: tooLarge ? 'message exceeds limits' : 'invalid JSON envelope' });
-            } catch {}
-            ws.close(tooLarge ? CLOSE_MESSAGE_TOO_LARGE : CLOSE_INVALID_JSON, tooLarge ? 'message_too_large' : 'invalid_json');
+            this.rejectInput(ws, scan === 'too_deep' ? 1009 : 1007,
+                scan === 'too_deep' ? 'payload_too_large' : 'bad_request');
             return;
         }
 
@@ -156,7 +179,7 @@ class RelayServer {
         try {
             parsed = JSON.parse(raw);
         } catch {
-            log('warn', `WS JSON无效 连接=${this.clientIdOf(ws)}`);
+            this.rejectInput(ws, 1007, 'bad_request');
             return;
         }
         if (this.handlePingMessage(ws, parsed)) return;
@@ -218,6 +241,17 @@ class RelayServer {
         } else {
             log('warn', `WS控制方缺失 被控方=${clientId}`);
         }
+    }
+
+    private rejectInput(ws: ServerWebSocket<WSData>, code: number, reason: string): void {
+        ws.data.rejected = true;
+        log('warn', 'WS拒绝帧 连接=' + this.clientIdOf(ws) + ' 原因=' + reason);
+        try {
+            this.sendFrame(ws, { type: 'error', code: reason });
+        } catch {
+            // Notification is best effort when the peer is already closing.
+        }
+        ws.close(code, reason);
     }
 
     onPong(ws: ServerWebSocket<WSData>): void {
@@ -381,10 +415,9 @@ class RelayServer {
 
 }
 
-type JsonScanResult = 'ok' | 'too_large' | 'too_deep' | 'invalid';
+type JsonScanResult = 'ok' | 'too_deep' | 'invalid';
 
-const scanJsonEnvelope = (raw: string, maxBytes: number, maxDepth: number): JsonScanResult => {
-    if (Buffer.byteLength(raw, 'utf8') > maxBytes) return 'too_large';
+const scanJsonEnvelope = (raw: string, maxDepth: number): JsonScanResult => {
     const stack: string[] = []; let inString = false; let escaped = false;
     for (const ch of raw) {
         if (inString) { if (escaped) { escaped = false; continue; } if (ch === '\\') { escaped = true; continue; } if (ch === '"') inString = false; continue; }
@@ -496,6 +529,8 @@ Bun.serve<WSData>({
     fetch: handleFetch,
     websocket: {
         maxPayloadLength: MAX_MESSAGE_BYTES,
+        backpressureLimit: OUTBOUND_BUFFER_BYTES,
+        closeOnBackpressureLimit: true,
         data: {} as WSData,
         open: (ws) => relay.onOpen(ws),
         message: (ws, msg) => relay.onMessage(ws, msg),
