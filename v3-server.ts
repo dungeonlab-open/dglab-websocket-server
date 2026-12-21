@@ -17,6 +17,12 @@ const DEFAULT_PUNISHMENT_DURATION = numberFromEnv(
 const PULSE_REPLACE_DELAY_MS = 150;
 // targetId 无效时使用的 WebSocket 关闭码
 const CLOSE_INVALID_TARGET_ID = 4001;
+const V3_ERROR_REASON: Record<string, string> = {
+    '402': '双方未配对',
+    '403': '消息格式无效或参数超限',
+    '404': '来源无效或目标离线',
+    '406': '通道无效',
+};
 
 const configuredMaxMessageBytes = Number(Bun.env.V3_MAX_MESSAGE_BYTES);
 const MAX_MESSAGE_BYTES = Number.isSafeInteger(configuredMaxMessageBytes) &&
@@ -97,19 +103,25 @@ class V3SocketServer {
     private appToWeb = new Map<ClientId, ClientId>();
     private pulseTimers = new Map<string, TimerTask>();
     private heartbeatTimer?: Timer;
+    private nextLogId = 0;
+    private readonly logIds = new WeakMap<ServerWebSocket<WSData>, number>();
+
+    private logId(ws?: ServerWebSocket<WSData>): string {
+        const id = ws && this.logIds.get(ws);
+        return id === undefined ? '-' : `#${id}`;
+    }
 
     constructor(port = PORT) {
         this.port = port;
     }
 
     onOpen(ws: ServerWebSocket<WSData>): void {
+        this.logIds.set(ws, ++this.nextLogId);
         const clientId = crypto.randomUUID();
         const targetId = ws.data.targetId?.trim() ?? '';
 
-        log('debug', targetId);
-
         if (ws.data.hasTargetId && !this.isAvailableTarget(targetId)) {
-            log('warn', `拒绝连接：无效 targetId=${targetId}`);
+            log('debug', '连接未建立', { 连接: this.logId(ws), 原因: '配对目标不可用' });
             this.closeInvalidTarget(ws, clientId, targetId);
             return;
         }
@@ -131,14 +143,13 @@ class V3SocketServer {
             message: 'targetId',
         });
 
+        log('info', '连接已建立', { 连接: this.logId(ws), 在线: this.connections.size });
+
         // 携带 targetId 的连接作为 APP 端直接加入指定控制端
         if (ws.data.hasTargetId) {
             const result = this.pair(targetId, clientId);
             if (!result.ok) {
-                log(
-                    'warn',
-                    `拒绝连接：targetId=${targetId} appId=${clientId} code=${result.code}`,
-                );
+                log('debug', '连接未建立', { 连接: this.logId(ws), 配对状态: result.code });
                 this.cancelIdleTimer(clientId);
                 this.connections.delete(clientId);
                 this.wsToClientId.delete(ws);
@@ -155,11 +166,6 @@ class V3SocketServer {
             this.sendToClient(targetId, bindMessage);
             this.send(ws, bindMessage);
         }
-
-        log(
-            'info',
-            `新 WebSocket 连接：${clientId}${targetId ? `，目标：${targetId}` : ''}，当前连接数：${this.connections.size}`,
-        );
     }
 
     onMessage(
@@ -188,20 +194,12 @@ class V3SocketServer {
 
         const parsed = this.parseProtocolMessage(rawMessage.toString());
         if (!parsed.ok) {
-            log(
-                'debug',
-                `消息格式错误 [${this.clientIdOf(ws)}]: code=${parsed.code}`,
-            );
             this.sendError(ws, '', '', parsed.code);
             return;
         }
 
         const data = parsed.data;
         if (!this.validateSource(data, ws)) {
-            log(
-                'warn',
-                `非法消息来源 [${this.clientIdOf(ws)}]: clientId=${data.clientId} targetId=${data.targetId}`,
-            );
             this.sendError(ws, data.clientId, data.targetId, '404');
             return;
         }
@@ -237,7 +235,6 @@ class V3SocketServer {
     onClose(
         ws: ServerWebSocket<WSData>,
         code: number,
-        reason: string,
     ): void {
         const clientId = this.wsToClientId.get(ws);
         if (!clientId) return;
@@ -247,6 +244,7 @@ class V3SocketServer {
         this.connections.delete(clientId);
 
         const pairedId = this.pairedId(clientId);
+        const peerLogId = this.logId(pairedId ? this.connections.get(pairedId)?.ws : undefined);
         const webId = this.webIdFor(clientId);
         const appId = webId ? this.webToApp.get(webId) : undefined;
         if (webId) this.clearClientTimers(webId);
@@ -254,7 +252,6 @@ class V3SocketServer {
 
         // 任一端断开时通知并关闭另一端，避免保留失效配对
         if (pairedId) {
-            log('info', `[${clientId}] 断开，关联配对：${pairedId}`);
             const pairedClient = this.connections.get(pairedId);
             if (pairedClient?.ws.readyState === WebSocket.OPEN) {
                 this.send(pairedClient.ws, {
@@ -264,23 +261,17 @@ class V3SocketServer {
                     message: '209',
                 });
                 pairedClient.ws.close(1000, 'partner_disconnected');
-                log('debug', `已通知并关闭配对连接：${pairedId}`);
             }
         }
 
-        log(
-            'info',
-            `[断开] ${clientId}，code=${code}，reason=${reason || '-'}，剩余连接数：${this.connections.size}`,
-        );
+        log(code === 1006 || code === 1011 ? 'warn' : 'info', '连接已断开', {
+            连接: this.logId(ws), 关闭码: code, 对端: peerLogId, 在线: this.connections.size,
+        });
     }
 
     startHeartbeat(): void {
         if (this.heartbeatTimer) return;
         this.heartbeatTimer = setInterval(() => {
-            log(
-                'debug',
-                `发送心跳，当前连接数：${this.connections.size}, 配对数：${this.webToApp.size}`,
-            );
             for (const [clientId, client] of this.connections) {
                 if (client.ws.readyState !== WebSocket.OPEN) continue;
                 client.lastHeartbeat = new Date();
@@ -292,7 +283,6 @@ class V3SocketServer {
                 });
             }
         }, HEARTBEAT_MS);
-        log('info', `心跳启动 interval=${HEARTBEAT_MS}ms`);
     }
 
     private startIdleTimer(clientId: ClientId): void {
@@ -304,7 +294,6 @@ class V3SocketServer {
         client.idleTimer = setTimeout(() => {
             this.closeIfUnpaired(clientId);
         }, IDLE_TIMEOUT_MS);
-        log('debug', `未配对超时计时开始：${clientId} timeout=${IDLE_TIMEOUT_MS}ms`);
     }
 
     private cancelIdleTimer(clientId: ClientId): void {
@@ -327,7 +316,7 @@ class V3SocketServer {
             message: 'idle_timeout',
         });
         client.ws.close(1000, 'idle_timeout');
-        log('warn', `未配对连接超时关闭：${clientId}`);
+        log('debug', '未配对连接空闲超时', { 连接: this.logId(client.ws) });
     }
 
     json(status: number, payload: unknown): Response {
@@ -346,6 +335,9 @@ class V3SocketServer {
         reason: string,
     ): void {
         ws.data.rejected = true;
+        log('warn', '连接触发输入限制', {
+            连接: this.logId(ws), 关闭码: code, 原因: reason === 'rate_limit' ? '流量超限' : '消息过大',
+        });
         this.sendError(ws, '', '', '403');
         ws.close(code, reason);
     }
@@ -400,10 +392,6 @@ class V3SocketServer {
     ): void {
         const { clientId: webId, targetId: appId } = data;
         const result = this.pair(webId, appId);
-        log(
-            'debug',
-            `绑定请求 [${this.clientIdOf(ws)}]: web=${webId} app=${appId} code=${result.code}`,
-        );
         const response = {
             type: 'bind',
             clientId: webId,
@@ -412,7 +400,7 @@ class V3SocketServer {
         };
 
         if (!result.ok) {
-            log('warn', `绑定失败：${webId} ↔ ${appId}，code=${result.code}`);
+            log('debug', '配对未完成', { 连接: this.logId(ws), 状态: result.code });
             this.send(ws, response);
             return;
         }
@@ -427,28 +415,16 @@ class V3SocketServer {
         routeType: 1 | 2 | 3,
     ): void {
         if (!this.isWebSender(ws, data)) {
-            log(
-                'warn',
-                `强度调整来源非法：sender=${this.clientIdOf(ws)} clientId=${data.clientId} targetId=${data.targetId}`,
-            );
             this.sendError(ws, data.clientId, data.targetId, '404');
             return;
         }
         if (!this.isPaired(data.clientId, data.targetId)) {
-            log(
-                'warn',
-                `强度调整配对无效：clientId=${data.clientId} targetId=${data.targetId}`,
-            );
             this.sendError(ws, data.clientId, data.targetId, '402');
             return;
         }
 
         const channel = normalizeChannel(data.channel, 1);
         if (!channel) {
-            log(
-                'warn',
-                `强度调整通道无效：clientId=${data.clientId} channel=invalid`,
-            );
             this.sendError(ws, data.clientId, data.targetId, '406');
             return;
         }
@@ -466,12 +442,10 @@ class V3SocketServer {
         });
 
         if (!sent) {
-            log('warn', `强度调整目标不存在：targetId=${data.targetId}`);
             this.sendError(ws, data.clientId, data.targetId, '404');
             return;
         }
 
-        log('debug', `强度调整：${strengthMessage}`);
     }
 
     private handleCustomStrength(
@@ -479,28 +453,16 @@ class V3SocketServer {
         data: ProtocolMessage,
     ): void {
         if (!this.isWebSender(ws, data)) {
-            log(
-                'warn',
-                `指定强度来源非法：sender=${this.clientIdOf(ws)} clientId=${data.clientId} targetId=${data.targetId}`,
-            );
             this.sendError(ws, data.clientId, data.targetId, '404');
             return;
         }
         if (!this.isPaired(data.clientId, data.targetId)) {
-            log(
-                'warn',
-                `指定强度配对无效：clientId=${data.clientId} targetId=${data.targetId}`,
-            );
             this.sendError(ws, data.clientId, data.targetId, '402');
             return;
         }
 
         const channel = normalizeChannel(data.channel, 1);
         if (!channel) {
-            log(
-                'warn',
-                `指定强度通道无效：clientId=${data.clientId} channel=invalid`,
-            );
             this.sendError(ws, data.clientId, data.targetId, '406');
             return;
         }
@@ -514,14 +476,12 @@ class V3SocketServer {
                 message: clearMessage,
             });
             if (!sent) {
-                log('warn', `清除通道目标不存在：targetId=${data.targetId}`);
                 this.sendError(ws, data.clientId, data.targetId, '404');
                 return;
             }
 
             this.clearTimer(data.clientId, channel.letter);
             this.notifyDone(ws, data.clientId, data.targetId);
-            log('debug', `清除通道：${clearMessage}`);
             return;
         }
 
@@ -534,11 +494,9 @@ class V3SocketServer {
             message: strengthMessage,
         });
         if (!sent) {
-            log('warn', `指定强度目标不存在：targetId=${data.targetId}`);
             this.sendError(ws, data.clientId, data.targetId, '404');
             return;
         }
-        log('debug', `指定强度：${strengthMessage}`);
     }
 
     private handleClientMessage(
@@ -546,35 +504,22 @@ class V3SocketServer {
         data: ProtocolMessage,
     ): void {
         if (!this.isWebSender(ws, data)) {
-            log(
-                'warn',
-                `波形消息来源非法：sender=${this.clientIdOf(ws)} clientId=${data.clientId} targetId=${data.targetId}`,
-            );
             this.sendError(ws, data.clientId, data.targetId, '404');
             return;
         }
         if (!this.isPaired(data.clientId, data.targetId)) {
-            log(
-                'warn',
-                `波形消息配对无效：clientId=${data.clientId} targetId=${data.targetId}`,
-            );
             this.sendError(ws, data.clientId, data.targetId, '402');
             return;
         }
 
         const channel = normalizeChannel(data.channel);
         if (!channel) {
-            log(
-                'warn',
-                `波形消息缺少通道：clientId=${data.clientId} targetId=${data.targetId}`,
-            );
             this.sendError(ws, data.clientId, data.targetId, '406');
             return;
         }
 
         const target = this.connections.get(data.targetId);
         if (!target || target.ws.readyState !== WebSocket.OPEN) {
-            log('warn', `波形消息目标不存在：targetId=${data.targetId}`);
             this.sendError(ws, data.clientId, data.targetId, '404');
             return;
         }
@@ -612,14 +557,9 @@ class V3SocketServer {
             intervalMs,
             ws,
         );
-        log(
-            'info',
-            `[${data.clientId}] 波形消息已发送：通道${channel.letter}, 包数${sequence.packetCount}, 时长${time}s${
-                sequence.parsed && sequence.totalFrames
-                    ? `, 总帧数${sequence.totalFrames}`
-                    : ', 原始格式透传'
-            }`,
-        );
+        log('debug', '波形已排队', {
+            连接: this.logId(ws), 通道: channel.letter, 包数: sequence.packetCount, 时长秒: time,
+        });
     }
 
     private forwardMessage(
@@ -627,10 +567,6 @@ class V3SocketServer {
         data: ProtocolMessage,
     ): void {
         if (!this.isPaired(data.clientId, data.targetId)) {
-            log(
-                'warn',
-                `转发消息配对无效：clientId=${data.clientId} targetId=${data.targetId} type=${String(data.type)}`,
-            );
             this.sendError(ws, data.clientId, data.targetId, '402');
             return;
         }
@@ -650,10 +586,6 @@ class V3SocketServer {
         });
 
         if (!sent) {
-            log(
-                'warn',
-                `转发消息目标不存在：sender=${senderId ?? '-'} recipient=${recipientId}`,
-            );
             this.sendError(ws, data.clientId, data.targetId, '404');
             return;
         }
@@ -663,10 +595,9 @@ class V3SocketServer {
             : data.message.startsWith('strength')
               ? 'strength'
               : '普通消息';
-        log(
-            'debug',
-            `转发${messageKind}：sender=${senderId ?? '-'} recipient=${recipientId} type=${String(data.type)}`,
-        );
+        log('debug', '消息已转发', {
+            连接: this.logId(ws), 对端: this.logId(this.connections.get(recipientId)?.ws), 类别: messageKind,
+        });
     }
 
     private queuePulse(
@@ -736,7 +667,6 @@ class V3SocketServer {
         if (task.timer) clearInterval(task.timer);
         if (task.startTimer) clearTimeout(task.startTimer);
         this.pulseTimers.delete(key);
-        log('debug', `[${key}] 定时器已清除`);
     }
 
     private clearClientTimers(clientId: ClientId): void {
@@ -763,7 +693,6 @@ class V3SocketServer {
             return { ok: false, code: '401' };
         }
         if (this.isPaired(webId, appId)) {
-            log('debug', `配对已存在，兼容重复绑定：${webId} ↔ ${appId}`);
             return { ok: true, code: '200' };
         }
         if (this.isBound(webId) || this.isBound(appId)) {
@@ -775,7 +704,10 @@ class V3SocketServer {
         this.appToWeb.set(appId, webId);
         this.cancelIdleTimer(webId);
         this.cancelIdleTimer(appId);
-        log('info', `配对成功：${webId} ↔ ${appId}`);
+        log('info', '配对成功', {
+            控制端: this.logId(this.connections.get(webId)?.ws),
+            被控端: this.logId(this.connections.get(appId)?.ws),
+        });
         return { ok: true, code: '200' };
     }
 
@@ -784,7 +716,6 @@ class V3SocketServer {
         if (appId) {
             this.webToApp.delete(clientId);
             this.appToWeb.delete(appId);
-            log('info', `解除配对：${clientId} ↔ ${appId}`);
             return;
         }
 
@@ -792,7 +723,6 @@ class V3SocketServer {
         if (webId) {
             this.appToWeb.delete(clientId);
             this.webToApp.delete(webId);
-            log('info', `解除配对：${webId} ↔ ${clientId}`);
         }
     }
 
@@ -832,10 +762,6 @@ class V3SocketServer {
         return this.wsToClientId.get(ws) === data.clientId;
     }
 
-    private clientIdOf(ws: ServerWebSocket<WSData>): ClientId {
-        return this.wsToClientId.get(ws) ?? '-';
-    }
-
     private sendToClient(clientId: ClientId, payload: ProtocolMessage): boolean {
         const client = this.connections.get(clientId);
         if (!client || client.ws.readyState !== WebSocket.OPEN) return false;
@@ -848,10 +774,9 @@ class V3SocketServer {
         targetId: ClientId,
         code: string,
     ): void {
-        log(
-            'debug',
-            `发送错误响应：clientId=${clientId || '-'} targetId=${targetId || '-'} code=${code}`,
-        );
+        log('debug', '消息已拒绝', {
+            连接: this.logId(ws), 状态: code, 原因: V3_ERROR_REASON[code] ?? '连接未建立',
+        });
         this.send(ws, {
             type: 'error',
             clientId,
@@ -882,9 +807,8 @@ class V3SocketServer {
         try {
             // 返回 0 表示消息已丢弃
             return ws.send(JSON.stringify(payload)) !== 0;
-        } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            log('error', `发送消息失败：${message}`);
+        } catch {
+            log('error', '消息发送失败', { 连接: this.logId(ws) });
             return false;
         }
     }
@@ -1090,24 +1014,23 @@ const LOG_WEIGHT: Record<LogLevel, number> = {
     error: 40,
 };
 
-const log = (level: LogLevel, message: string): void => {
+const log = (
+    level: LogLevel,
+    event: string,
+    details: Record<string, string | number> = {},
+): void => {
     if (LOG_WEIGHT[level] < LOG_WEIGHT[ACTIVE_LOG_LEVEL]) return;
-
-    const timestamp = new Date().toISOString();
-    const line = `${timestamp} [${level.toUpperCase()}] [V3] ${message}`;
-    if (level === 'debug') {
-        console.debug(line);
-        return;
-    }
-    if (level === 'warn') {
-        console.warn(line);
-        return;
-    }
-    if (level === 'error') {
-        console.error(line);
-        return;
-    }
-    console.log(line);
+    const fields = Object.entries(details).map(([key, value]) =>
+        `${key}=${typeof value === 'string' && /[\s\p{C}]/u.test(value)
+            ? JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029]/g, (char) =>
+                `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)
+            : value}`,
+    ).join(' ');
+    const line = `${new Date().toISOString()} ${level.toUpperCase().padEnd(5)} [V3] ${event}${fields ? ` | ${fields}` : ''}`;
+    if (level === 'debug') console.debug(line);
+    else if (level === 'warn') console.warn(line);
+    else if (level === 'error') console.error(line);
+    else console.log(line);
 };
 
 const handleFetch = (
@@ -1144,9 +1067,9 @@ Bun.serve<WSData>({
         closeOnBackpressureLimit: true,
         open: (ws) => relay.onOpen(ws),
         message: (ws, message) => relay.onMessage(ws, message),
-        close: (ws, code, reason) => relay.onClose(ws, code, reason),
+        close: (ws, code) => relay.onClose(ws, code),
     },
 });
 
 relay.startHeartbeat();
-log('info', `服务启动 port=${relay.port}`);
+log('info', '中继已启动', { 端口: relay.port, 心跳间隔秒: HEARTBEAT_MS / 1000 });

@@ -66,6 +66,13 @@ class RelayServer {
     private missedWsPongs = new Map<ServerWebSocket<WSData>, number>();
     private heartbeatTimer?: Timer;
     private wsPingTimer?: Timer;
+    private nextLogId = 0;
+    private readonly logIds = new WeakMap<ServerWebSocket<WSData>, number>();
+
+    private logId(ws: ServerWebSocket<WSData>): string {
+        const id = this.logIds.get(ws);
+        return id === undefined ? '-' : `#${id}`;
+    }
 
     constructor(port = PORT) {
         this.port = port;
@@ -88,17 +95,6 @@ class RelayServer {
         ws.send(JSON.stringify(payload));
     }
 
-    clientIdOf(ws: ServerWebSocket<WSData>): string {
-        return this.wsToClientId.get(ws) ?? '-';
-    }
-
-    describeData(data: unknown): string {
-        if (!isJsonObject(data)) return '操作=- 请求=-';
-        const op = typeof data.m === 'string' ? data.m : '-';
-        const reqId = typeof data.reqId === 'string' ? data.reqId : '-';
-        return `操作=${op} 请求=${reqId}`;
-    }
-
     private broadcastHeartbeat(): void {
         const payload = JSON.stringify({ type: 'heartbeat' });
         for (const ws of this.sockets) {
@@ -114,10 +110,7 @@ class RelayServer {
 
             const missed = this.missedWsPongs.get(ws) ?? 0;
             if (missed >= MAX_MISSED_WS_PONGS) {
-                log(
-                    'warn',
-                    `WS探活超时 连接=${this.clientIdOf(ws)} 未响应=${missed}`,
-                );
+                log('warn', '连接探活超时', { 连接: this.logId(ws), 连续未响应: missed });
                 ws.terminate();
                 continue;
             }
@@ -128,6 +121,7 @@ class RelayServer {
     }
 
     onOpen(ws: ServerWebSocket<WSData>): void {
+        this.logIds.set(ws, ++this.nextLogId);
         const clientId = this.createClientId();
         this.sendFrame(ws, { type: 'hello', clientId });
 
@@ -184,10 +178,6 @@ class RelayServer {
         }
         if (this.handlePingMessage(ws, parsed)) return;
         if (!isMessageFrame(parsed)) {
-            log(
-                'debug',
-                `WS忽略帧 连接=${this.clientIdOf(ws)} 类型=${describeFrameType(parsed)}`,
-            );
             return;
         }
         const msg = parsed;
@@ -198,7 +188,7 @@ class RelayServer {
         // 控制方消息按 clientId 下发给指定被控方
         if (this.controllersById.has(clientId)) {
             if (typeof msg.clientId !== 'string') {
-                log('warn', `WS目标缺失 控制方=${clientId}`);
+                log('debug', '消息已拒绝', { 连接: this.logId(ws), 原因: '缺少目标' });
                 this.sendFrame(ws, {
                     type: 'error',
                     code: 'bad_request',
@@ -211,12 +201,9 @@ class RelayServer {
             const clientWs = this.controlledClients.get(ws)?.get(tid);
             if (clientWs?.readyState === WebSocket.OPEN) {
                 this.sendFrame(clientWs, { type: 'message', data: msg.data });
-                log(
-                    'info',
-                    `WS转发 控制方=${clientId} 被控方=${tid} ${this.describeData(msg.data)}`,
-                );
+                log('debug', '消息已转发', { 控制端: this.logId(ws), 被控端: this.logId(clientWs), 字节: bytes });
             } else {
-                log('warn', `WS被控方不存在 控制方=${clientId} 被控方=${tid}`);
+                log('debug', '消息已拒绝', { 连接: this.logId(ws), 原因: '被控端不在线' });
                 this.sendFrame(ws, {
                     type: 'error',
                     code: 'client_not_found',
@@ -234,18 +221,19 @@ class RelayServer {
                 clientId,
                 data: msg.data,
             });
-            log(
-                'info',
-                `WS上报 被控方=${clientId} 控制方=${this.clientIdOf(controllerWs)} ${this.describeData(msg.data)}`,
-            );
+            log('debug', '消息已上报', { 被控端: this.logId(ws), 控制端: this.logId(controllerWs), 字节: bytes });
         } else {
-            log('warn', `WS控制方缺失 被控方=${clientId}`);
+            log('debug', '消息已拒绝', { 连接: this.logId(ws), 原因: '控制端不在线' });
         }
     }
 
     private rejectInput(ws: ServerWebSocket<WSData>, code: number, reason: string): void {
         ws.data.rejected = true;
-        log('warn', 'WS拒绝帧 连接=' + this.clientIdOf(ws) + ' 原因=' + reason);
+        log(reason === 'bad_request' ? 'debug' : 'warn', '输入已拒绝', {
+            连接: this.logId(ws), 关闭码: code,
+            原因: reason === 'bad_request' ? '消息格式无效'
+                : reason === 'rate_limited' ? '流量超限' : '消息大小或嵌套深度超限',
+        });
         try {
             this.sendFrame(ws, { type: 'error', code: reason });
         } catch {
@@ -258,7 +246,7 @@ class RelayServer {
         this.missedWsPongs.set(ws, 0);
     }
 
-    onClose(ws: ServerWebSocket<WSData>, code: number, reason: string): void {
+    onClose(ws: ServerWebSocket<WSData>, code: number): void {
         this.sockets.delete(ws);
         this.missedWsPongs.delete(ws);
         const clientId = this.wsToClientId.get(ws);
@@ -274,20 +262,18 @@ class RelayServer {
             this.cancelIdleTimer(ws);
 
             if (clients) {
-                for (const [cId, cWs] of clients) {
+                for (const cWs of clients.values()) {
                     this.clientToController.delete(cWs);
                     this.sendFrame(cWs, {
                         type: 'controller_disconnected',
                         clientId,
                     });
                     cWs.close(CLOSE_CONTROLLER_DISCONNECTED, 'controller_disconnected');
-                    log('info', `踢出被控方 被控方=${cId} 控制方=${clientId}`);
                 }
             }
-            log(
-                'info',
-                `控制方断开 控制方=${clientId} 码=${code} 原因=${reason || '-'} 踢出=${clients?.size ?? 0}`,
-            );
+            log(code === 1006 || code === 1011 ? 'warn' : 'info', '控制端已断开', {
+                连接: this.logId(ws), 关闭码: code, 断开被控端: clients?.size ?? 0, 在线: this.sockets.size,
+            });
             return;
         }
 
@@ -304,10 +290,9 @@ class RelayServer {
                 });
                 if (!clients || clients.size === 0) this.startIdleTimer(controllerWs);
             }
-            log(
-                'info',
-                `被控方断开 被控方=${clientId} 控制方=${this.clientIdOf(controllerWs)} 码=${code} 原因=${reason || '-'}`,
-            );
+            log(code === 1006 || code === 1011 ? 'warn' : 'info', '被控端已断开', {
+                连接: this.logId(ws), 控制端: this.logId(controllerWs), 关闭码: code, 在线: this.sockets.size,
+            });
         }
     }
 
@@ -343,7 +328,7 @@ class RelayServer {
         this.controllersById.set(clientId, ws);
         this.controlledClients.set(ws, new Map());
         this.startIdleTimer(ws);
-        log('info', `控制方连接 控制方=${clientId}`);
+        log('info', '控制端已连接', { 连接: this.logId(ws), 在线: this.sockets.size });
     }
 
     private attachClient(
@@ -355,10 +340,7 @@ class RelayServer {
         if (!controllerWs || controllerWs.readyState !== WebSocket.OPEN) {
             this.sendFrame(ws, { type: 'error', code: 'controller_not_found' });
             ws.close(CLOSE_CONTROLLER_NOT_FOUND, 'controller_not_found');
-            log(
-                'warn',
-                `被控方拒绝 被控方=${clientId} 目标=${tid} 原因=控制方不存在`,
-            );
+            log('debug', '连接未建立', { 连接: this.logId(ws), 原因: '控制端不存在' });
             return;
         }
 
@@ -366,10 +348,9 @@ class RelayServer {
         if (!clients) {
             this.sendFrame(ws, { type: 'error', code: 'controller_not_found' });
             ws.close(CLOSE_CONTROLLER_NOT_FOUND, 'controller_not_found');
-            log(
-                'error',
-                `被控方拒绝 被控方=${clientId} 目标=${tid} 原因=控制方映射缺失`,
-            );
+            log('error', '控制端配对状态缺失', {
+                连接: this.logId(ws), 控制端: this.logId(controllerWs),
+            });
             return;
         }
 
@@ -382,26 +363,23 @@ class RelayServer {
             clientId: tid,
         });
         this.sendFrame(controllerWs, { type: 'client_attached', clientId });
-        log(
-            'info',
-            `被控方接入 被控方=${clientId} 控制方=${tid} 总数=${clients.size}`,
-        );
+        log('info', '被控端已配对', {
+            连接: this.logId(ws), 控制端: this.logId(controllerWs), 已配对: clients.size, 在线: this.sockets.size,
+        });
     }
 
     private startIdleTimer(controllerWs: ServerWebSocket<WSData>) {
         // 没有被控方接入的控制方会在超时后自动关闭
         this.cancelIdleTimer(controllerWs);
-        const clientId = this.wsToClientId.get(controllerWs);
         const timer = setTimeout(() => {
             this.idleTimers.delete(controllerWs);
             if (controllerWs.readyState === WebSocket.OPEN) {
                 this.sendFrame(controllerWs, { type: 'idle_timeout' });
                 controllerWs.close(CLOSE_IDLE_TIMEOUT, 'idle_timeout');
-                log('warn', `控制方空闲超时 控制方=${clientId ?? '-'}`);
+                log('debug', '未配对控制端空闲超时', { 连接: this.logId(controllerWs) });
             }
         }, IDLE_TIMEOUT_MS);
         this.idleTimers.set(controllerWs, timer);
-        log('debug', `空闲计时开始 控制方=${clientId ?? '-'}`);
     }
 
     private cancelIdleTimer(controllerWs: ServerWebSocket<WSData>) {
@@ -409,7 +387,6 @@ class RelayServer {
         if (timer) {
             clearTimeout(timer);
             this.idleTimers.delete(controllerWs);
-            log('debug', `空闲计时取消 控制方=${this.clientIdOf(controllerWs)}`);
         }
     }
 
@@ -433,11 +410,6 @@ const isJsonObject = (value: unknown): value is JsonObject =>
 
 const isMessageFrame = (value: unknown): value is MessageFrame =>
     isJsonObject(value) && value.type === 'message';
-
-const describeFrameType = (value: unknown): string => {
-    if (!isJsonObject(value)) return '-';
-    return typeof value.type === 'string' ? value.type : '-';
-};
 
 function numberFromEnv(name: string, fallback: number): number {
     const value = Number(Bun.env[name]);
@@ -476,23 +448,23 @@ const LOG_WEIGHT: Record<LogLevel, number> = {
     error: 40,
 };
 
-const log = (level: LogLevel, message: string): void => {
+const log = (
+    level: LogLevel,
+    event: string,
+    details: Record<string, string | number> = {},
+): void => {
     if (LOG_WEIGHT[level] < LOG_WEIGHT[ACTIVE_LOG_LEVEL]) return;
-
-    const line = `[V4] ${message}`;
-    if (level === 'debug') {
-        console.debug(line);
-        return;
-    }
-    if (level === 'warn') {
-        console.warn(line);
-        return;
-    }
-    if (level === 'error') {
-        console.error(line);
-        return;
-    }
-    console.log(line);
+    const fields = Object.entries(details).map(([key, value]) =>
+        `${key}=${typeof value === 'string' && /[\s\p{C}]/u.test(value)
+            ? JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029]/g, (char) =>
+                `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)
+            : value}`,
+    ).join(' ');
+    const line = `${new Date().toISOString()} ${level.toUpperCase().padEnd(5)} [V4] ${event}${fields ? ` | ${fields}` : ''}`;
+    if (level === 'debug') console.debug(line);
+    else if (level === 'warn') console.warn(line);
+    else if (level === 'error') console.error(line);
+    else console.log(line);
 };
 
 const handleFetch = (
@@ -511,10 +483,6 @@ const handleFetch = (
         url.searchParams.get('tid') ??
         undefined;
     if (server.upgrade(req, { data: { tid } })) {
-        log(
-            'debug',
-            `WS升级 角色=${tid ? '被控方' : '控制方'} 目标=${tid ?? '-'}`,
-        );
         return;
     }
 
@@ -535,10 +503,10 @@ Bun.serve<WSData>({
         open: (ws) => relay.onOpen(ws),
         message: (ws, msg) => relay.onMessage(ws, msg),
         pong: (ws) => relay.onPong(ws),
-        close: (ws, code, reason) => relay.onClose(ws, code, reason),
+        close: (ws, code) => relay.onClose(ws, code),
     },
 });
 
 relay.startHeartbeat();
 relay.startWsPing();
-log('info', `服务启动 端口=${relay.port} 路径=${PREFIX}`);
+log('info', '中继已启动', { 端口: relay.port, 路径: PREFIX, 心跳间隔秒: HEARTBEAT_MS / 1000 });
