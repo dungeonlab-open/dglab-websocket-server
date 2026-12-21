@@ -112,6 +112,10 @@ bun run dev:v3
 | `LOG_LEVEL` | `info` | 日志等级，支持 `debug`、`info`、`warn`、`error` |
 | `VERBOSE` | `false` | 设置为 `true` 时强制开启 debug 日志 |
 
+V3 默认单条消息上限为 256 KiB。可通过 `V3_MAX_MESSAGE_BYTES` 设置为不超过 1 MiB 的正整数。单次 V3 波形请求最多 300 秒，更长的波形请分段发送。无效请求继续使用 V3 应用层错误码 `403`
+
+默认 `info` 记录启动、连接、配对和警告；排查转发和拒绝原因时可设为 `LOG_LEVEL=debug`。日志里的 `#1` 等编号只在当前进程内有效，不输出配对 ID 或消息正文
+
 ## V4 协议
 
 V4 是推荐协议。控制方先连接服务端获取 `clientId`，被控方再通过 `tid=控制方clientId` 接入。控制方通过 WebSocket 向指定被控方发送消息。
