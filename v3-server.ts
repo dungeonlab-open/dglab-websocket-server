@@ -18,6 +18,18 @@ const PULSE_REPLACE_DELAY_MS = 150;
 // targetId 无效时使用的 WebSocket 关闭码
 const CLOSE_INVALID_TARGET_ID = 4001;
 
+const configuredMaxMessageBytes = Number(Bun.env.V3_MAX_MESSAGE_BYTES);
+const MAX_MESSAGE_BYTES = Number.isSafeInteger(configuredMaxMessageBytes) &&
+    configuredMaxMessageBytes > 0 && configuredMaxMessageBytes <= 1024 * 1024
+    ? configuredMaxMessageBytes
+    : 256 * 1024;
+const MAX_JSON_DEPTH = 64;
+const INPUT_WINDOW_MS = 1000;
+const MAX_MESSAGES_PER_WINDOW = 120;
+const MAX_BYTES_PER_WINDOW = MAX_MESSAGE_BYTES * 8;
+const MAX_LEGACY_PULSE_BYTES = 2 * 1024 * 1024;
+const MAX_PULSE_DURATION_SECONDS = 300;
+
 type ClientId = string;
 type MessageType = string | number;
 type LogLevel = 'debug' | 'info' | 'warn' | 'error';
@@ -32,6 +44,8 @@ interface WSData {
     clientId?: ClientId;
     targetId?: ClientId;
     hasTargetId?: boolean;
+    inputBudget?: { startedAt: number; messages: number; bytes: number };
+    rejected?: boolean;
 }
 
 interface ClientEntry {
@@ -58,15 +72,8 @@ interface RouteResult {
 }
 
 interface TimerTask {
-    clientId: ClientId;
-    targetId: ClientId;
-    channel: ChannelLetter;
-    messages: ProtocolMessage[];
-    targetWs: ServerWebSocket<WSData>;
-    sourceWs: ServerWebSocket<WSData>;
-    remaining: number;
-    nextIndex: number;
     timer?: Timer;
+    startTimer?: Timer;
 }
 
 interface PulseSequence {
@@ -159,13 +166,30 @@ class V3SocketServer {
         ws: ServerWebSocket<WSData>,
         rawMessage: string | Buffer<ArrayBuffer>,
     ): void {
-        const message = rawMessage.toString();
-        log('debug', `收到消息 [${this.clientIdOf(ws)}]: ${message}`);
+        if (ws.data.rejected || !this.wsToClientId.has(ws)) return;
+        const bytes = typeof rawMessage === 'string'
+            ? Buffer.byteLength(rawMessage, 'utf8')
+            : rawMessage.byteLength;
+        if (bytes > MAX_MESSAGE_BYTES) {
+            this.rejectConnection(ws, 1009, 'message_too_big');
+            return;
+        }
+        const now = performance.now();
+        let budget = ws.data.inputBudget;
+        if (!budget || now - budget.startedAt >= INPUT_WINDOW_MS) {
+            budget = ws.data.inputBudget = { startedAt: now, messages: 0, bytes: 0 };
+        }
+        budget.messages += 1;
+        budget.bytes += bytes;
+        if (budget.messages > MAX_MESSAGES_PER_WINDOW || budget.bytes > MAX_BYTES_PER_WINDOW) {
+            this.rejectConnection(ws, 1008, 'rate_limit');
+            return;
+        }
 
-        const parsed = this.parseProtocolMessage(message);
+        const parsed = this.parseProtocolMessage(rawMessage.toString());
         if (!parsed.ok) {
             log(
-                'warn',
+                'debug',
                 `消息格式错误 [${this.clientIdOf(ws)}]: code=${parsed.code}`,
             );
             this.sendError(ws, '', '', parsed.code);
@@ -316,15 +340,24 @@ class V3SocketServer {
         });
     }
 
-    private parseProtocolMessage(
-        rawMessage: string | Buffer<ArrayBuffer>,
-    ):
+    private rejectConnection(
+        ws: ServerWebSocket<WSData>,
+        code: number,
+        reason: string,
+    ): void {
+        ws.data.rejected = true;
+        this.sendError(ws, '', '', '403');
+        ws.close(code, reason);
+    }
+
+    private parseProtocolMessage(rawMessage: string):
         | { ok: true; data: ProtocolMessage }
         | { ok: false; code: string } {
         // 先校验公共字段，具体业务字段由各处理器继续校验
+        if (scanJson(rawMessage) !== 'ok') return { ok: false, code: '403' };
         let parsed: unknown;
         try {
-            parsed = JSON.parse(rawMessage.toString());
+            parsed = JSON.parse(rawMessage);
         } catch {
             return { ok: false, code: '403' };
         }
@@ -414,7 +447,7 @@ class V3SocketServer {
         if (!channel) {
             log(
                 'warn',
-                `强度调整通道无效：clientId=${data.clientId} channel=${String(data.channel)}`,
+                `强度调整通道无效：clientId=${data.clientId} channel=invalid`,
             );
             this.sendError(ws, data.clientId, data.targetId, '406');
             return;
@@ -466,7 +499,7 @@ class V3SocketServer {
         if (!channel) {
             log(
                 'warn',
-                `指定强度通道无效：clientId=${data.clientId} channel=${String(data.channel)}`,
+                `指定强度通道无效：clientId=${data.clientId} channel=invalid`,
             );
             this.sendError(ws, data.clientId, data.targetId, '406');
             return;
@@ -549,8 +582,12 @@ class V3SocketServer {
         // 将完整波形拆成固定频率的数据包后交给定时队列发送
         const time = normalizePositiveInteger(
             data.time,
-            DEFAULT_PUNISHMENT_DURATION,
+            Math.min(normalizePositiveInteger(DEFAULT_PUNISHMENT_DURATION, 5), MAX_PULSE_DURATION_SECONDS),
         );
+        if (time > MAX_PULSE_DURATION_SECONDS) {
+            this.sendError(ws, data.clientId, data.targetId, '403');
+            return;
+        }
         const sendsPerSecond = normalizeSendsPerSecond(
             DEFAULT_PUNISHMENT_TIME,
         );
@@ -562,6 +599,10 @@ class V3SocketServer {
             sendsPerSecond,
         );
 
+        if (!sequence) {
+            this.sendError(ws, data.clientId, data.targetId, '403');
+            return;
+        }
         this.queuePulse(
             data.clientId,
             data.targetId,
@@ -624,7 +665,7 @@ class V3SocketServer {
               : '普通消息';
         log(
             'debug',
-            `转发${messageKind}：sender=${senderId ?? '-'} recipient=${recipientId} type=${String(data.type)} message=${data.message}`,
+            `转发${messageKind}：sender=${senderId ?? '-'} recipient=${recipientId} type=${String(data.type)}`,
         );
     }
 
@@ -638,126 +679,53 @@ class V3SocketServer {
         sourceWs: ServerWebSocket<WSData>,
     ): void {
         const key = timerKey(clientId, channel.letter);
-        const oldTask = this.pulseTimers.get(key);
-        if (oldTask) {
-            log('info', `[${key}] 清除现有定时器，准备发送新消息`);
+        const replacing = this.pulseTimers.has(key);
+        this.clearTimer(clientId, channel.letter);
+
+        const task: TimerTask = {};
+        let nextIndex = 0;
+        this.pulseTimers.set(key, task);
+
+        const sendNext = (): boolean => {
+            if (this.pulseTimers.get(key) !== task) return false;
+            if (sourceWs.readyState !== WebSocket.OPEN ||
+                !this.isPaired(clientId, targetId)) {
+                this.clearTimer(clientId, channel.letter);
+                return false;
+            }
+            const message = messages[nextIndex];
+            if (!message || !this.send(targetWs, message)) {
+                this.clearTimer(clientId, channel.letter);
+                return false;
+            }
+            nextIndex += 1;
+            if (nextIndex < messages.length) return true;
             this.clearTimer(clientId, channel.letter);
-            this.send(targetWs, {
-                type: 'msg',
-                clientId,
-                targetId,
-                message: `clear-${channel.number}`,
-            });
-            this.send(sourceWs, {
-                type: 'notify',
-                clientId,
-                targetId,
-                message: `当前通道${channel.letter}有正在发送的消息，覆盖之前的消息`,
-            });
-
-            setTimeout(() => {
-                this.startPulse(
-                    clientId,
-                    targetId,
-                    channel.letter,
-                    targetWs,
-                    messages,
-                    intervalMs,
-                    sourceWs,
-                );
-            }, PULSE_REPLACE_DELAY_MS);
-            return;
-        }
-
-        this.startPulse(
-            clientId,
-            targetId,
-            channel.letter,
-            targetWs,
-            messages,
-            intervalMs,
-            sourceWs,
-        );
-    }
-
-    private startPulse(
-        clientId: ClientId,
-        targetId: ClientId,
-        channel: ChannelLetter,
-        targetWs: ServerWebSocket<WSData>,
-        messages: ProtocolMessage[],
-        intervalMs: number,
-        sourceWs: ServerWebSocket<WSData>,
-    ): void {
-        const key = timerKey(clientId, channel);
-        const firstMessage = messages[0];
-        if (!firstMessage) {
-            log('warn', `[${key}] 波形消息为空，停止发送`);
             this.notifyDone(sourceWs, clientId, targetId);
-            return;
-        }
-
-        const task: TimerTask = {
-            clientId,
-            targetId,
-            channel,
-            messages,
-            targetWs,
-            sourceWs,
-            remaining: messages.length,
-            nextIndex: 0,
+            return false;
+        };
+        const start = (): void => {
+            task.startTimer = undefined;
+            if (sendNext()) task.timer = setInterval(sendNext, intervalMs);
         };
 
-        this.sendPulsePacket(task, firstMessage);
-        task.remaining -= 1;
-        task.nextIndex += 1;
-        log('info', `[${key}] 消息发送中，剩余次数：${task.remaining}`);
-
-        if (task.remaining <= 0) {
-            log('info', `[${key}] 消息已发送完成（仅 1 条）`);
-            this.notifyDone(sourceWs, clientId, targetId);
+        if (!replacing) {
+            start();
             return;
         }
-
-        task.timer = setInterval(() => {
-            if (targetWs.readyState !== WebSocket.OPEN) {
-                log('warn', `[${key}] 目标连接已断开，停止发送`);
-                this.clearTimer(clientId, channel);
-                return;
-            }
-
-            const message = task.messages[task.nextIndex];
-            if (!message) {
-                log('warn', `[${key}] 波形消息序列已耗尽，停止发送`);
-                this.clearTimer(clientId, channel);
-                this.notifyDone(sourceWs, clientId, targetId);
-                return;
-            }
-
-            this.sendPulsePacket(task, message);
-            task.remaining -= 1;
-            task.nextIndex += 1;
-            if (task.remaining <= 0) {
-                log('info', `[${key}] 消息发送完毕`);
-                this.clearTimer(clientId, channel);
-                this.notifyDone(sourceWs, clientId, targetId);
-            }
-        }, intervalMs);
-
-        this.pulseTimers.set(key, task);
-    }
-
-    private sendPulsePacket(task: TimerTask, message: ProtocolMessage): void {
-        const key = timerKey(task.clientId, task.channel);
-        const packetIndex = task.nextIndex + 1;
-        const packetCount = task.messages.length;
-        const body = JSON.stringify(message);
-        if (this.send(task.targetWs, message)) {
-            log(
-                'info',
-                `[${key}] 实际发出包体 ${packetIndex}/${packetCount}: ${body}`,
-            );
-        }
+        this.send(targetWs, {
+            type: 'msg',
+            clientId,
+            targetId,
+            message: `clear-${channel.number}`,
+        });
+        this.send(sourceWs, {
+            type: 'notify',
+            clientId,
+            targetId,
+            message: `当前通道${channel.letter}有正在发送的消息，覆盖之前的消息`,
+        });
+        task.startTimer = setTimeout(start, PULSE_REPLACE_DELAY_MS);
     }
 
     private clearTimer(clientId: ClientId, channel: ChannelLetter): void {
@@ -766,19 +734,14 @@ class V3SocketServer {
         if (!task) return;
 
         if (task.timer) clearInterval(task.timer);
+        if (task.startTimer) clearTimeout(task.startTimer);
         this.pulseTimers.delete(key);
         log('debug', `[${key}] 定时器已清除`);
     }
 
     private clearClientTimers(clientId: ClientId): void {
-        let cleared = 0;
-        for (const [key, task] of this.pulseTimers) {
-            if (task.clientId !== clientId) continue;
-            if (task.timer) clearInterval(task.timer);
-            this.pulseTimers.delete(key);
-            cleared += 1;
-        }
-        log('info', `[${clientId}] 清除了 ${cleared} 个定时器`);
+        this.clearTimer(clientId, 'A');
+        this.clearTimer(clientId, 'B');
     }
 
     private notifyDone(
@@ -917,8 +880,8 @@ class V3SocketServer {
     ): boolean {
         if (ws.readyState !== WebSocket.OPEN) return false;
         try {
-            ws.send(JSON.stringify(payload));
-            return true;
+            // 返回 0 表示消息已丢弃
+            return ws.send(JSON.stringify(payload)) !== 0;
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             log('error', `发送消息失败：${message}`);
@@ -948,7 +911,7 @@ const buildPulseSequence = (
     channel: ChannelLetter,
     time: number,
     sendsPerSecond: number,
-): PulseSequence => {
+): PulseSequence | undefined => {
     const packetCount = Math.max(1, time * sendsPerSecond);
     const baseMessage = {
         type: 'msg',
@@ -957,12 +920,13 @@ const buildPulseSequence = (
     };
     const parsed = parsePulseMessage(data.message);
 
+    if (parsed === 'too_deep') return;
     if (!parsed) {
+        const message = { ...baseMessage, message: `pulse-${data.message}` };
+        // 限制旧格式波形的累计发送字节
+        if (Buffer.byteLength(JSON.stringify(message), 'utf8') * packetCount > MAX_LEGACY_PULSE_BYTES) return;
         return {
-            messages: Array.from({ length: packetCount }, () => ({
-                ...baseMessage,
-                message: `pulse-${data.message}`,
-            })),
+            messages: Array<ProtocolMessage>(packetCount).fill(message),
             packetCount,
             parsed: false,
         };
@@ -984,13 +948,19 @@ const buildPulseSequence = (
     };
 };
 
-const parsePulseMessage = (message: string): ParsedPulseMessage | undefined => {
+const parsePulseMessage = (
+    message: string,
+): ParsedPulseMessage | 'too_deep' | undefined => {
     const separatorIndex = message.indexOf(':');
     if (separatorIndex <= 0) return;
 
+    const body = message.slice(separatorIndex + 1);
+    const scan = scanJson(body);
+    if (scan === 'too_deep') return scan;
+    if (scan !== 'ok') return;
     let parsed: unknown;
     try {
-        parsed = JSON.parse(message.slice(separatorIndex + 1));
+        parsed = JSON.parse(body);
     } catch {
         return;
     }
@@ -1035,7 +1005,8 @@ const normalizeSendsPerSecond = (value: number): number => {
 };
 
 const normalizeNumber = (value: unknown, fallback: number): number => {
-    const parsed = typeof value === 'number' ? value : Number(value);
+    if (typeof value !== 'number' && typeof value !== 'string') return fallback;
+    const parsed = Number(value);
     if (!Number.isFinite(parsed)) return fallback;
     return Math.trunc(parsed);
 };
@@ -1064,7 +1035,31 @@ const hasOwn = (value: object, key: string): boolean =>
 
 const isProtocolType = (value: unknown): value is MessageType =>
     (typeof value === 'string' && value.length > 0) ||
-    typeof value === 'number';
+    (typeof value === 'number' && Number.isFinite(value));
+
+// 解析前检查嵌套深度，跳过字符串内容
+const scanJson = (raw: string): 'ok' | 'invalid' | 'too_deep' => {
+    const stack: string[] = [];
+    let quoted = false;
+    let escaped = false;
+
+    for (const char of raw) {
+        if (quoted) {
+            if (escaped) escaped = false;
+            else if (char === '\\') escaped = true;
+            else if (char === '"') quoted = false;
+        } else if (char === '"') {
+            quoted = true;
+        } else if (char === '{' || char === '[') {
+            if (stack.length >= MAX_JSON_DEPTH) return 'too_deep';
+            stack.push(char);
+        } else if (char === '}' || char === ']') {
+            if (stack.pop() !== (char === '}' ? '{' : '[')) return 'invalid';
+        }
+    }
+
+    return quoted || stack.length > 0 ? 'invalid' : 'ok';
+};
 
 function numberFromEnv(name: string, fallback: number): number {
     const value = Number(Bun.env[name]);
@@ -1144,6 +1139,9 @@ Bun.serve<WSData>({
     port: relay.port,
     fetch: (req, server) => handleFetch(relay, req, server),
     websocket: {
+        maxPayloadLength: MAX_MESSAGE_BYTES,
+        backpressureLimit: MAX_BYTES_PER_WINDOW,
+        closeOnBackpressureLimit: true,
         open: (ws) => relay.onOpen(ws),
         message: (ws, message) => relay.onMessage(ws, message),
         close: (ws, code, reason) => relay.onClose(ws, code, reason),

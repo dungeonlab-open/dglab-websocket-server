@@ -112,6 +112,8 @@ Copy `.env.example` to `.env` and adjust the values as needed.
 | `LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, or `error` |
 | `VERBOSE` | `false` | Set to `true` to force debug logging |
 
+V3 defaults to a 256 KiB message limit. Set `V3_MAX_MESSAGE_BYTES` to a positive integer at most 1 MiB to override it. V3 Pulse requests are limited to 300 seconds; send longer sequences in segments. Invalid requests continue to use the V3 `403` application error
+
 ## V4 protocol
 
 V4 is the recommended protocol. A controller connects to the server first and receives a `clientId`. App clients then connect using `tid=<controller-client-id>`. The controller sends WebSocket messages to individual app clients.
