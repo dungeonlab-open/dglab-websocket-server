@@ -8,6 +8,9 @@
 
 </div>
 
+> [!IMPORTANT]
+> 关于本项目的商业使用、安全指引及责任边界，请参阅 [DG-LAB 开放协议与开源项目商用及安全说明](https://github.com/dungeonlab-open/.github/blob/main/DG-LAB_LICENSE_CN.md)
+
 DG-LAB WebSocket Server 是 [DGLAB KIT](https://github.com/dungeonlab-open/dglab-kit/) 的服务端实现，基于 Bun 提供 DG-LAB APP 与控制端之间的 WebSocket Relay 服务。
 
 它可以作为本地开发服务，也可以作为第三方业务服务与 DG-LAB APP 通信时的中转层。
